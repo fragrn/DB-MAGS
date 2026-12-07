@@ -592,6 +592,193 @@ class ReproductionRuntime:
             "slow_log_evidence": slow_log_evidence,
         }
 
+    def _execute_propagation(
+        self,
+        blueprint: ReproductionBlueprint,
+        run_dir: Path,
+        propagation_spec: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute only graph-root TaskSpecs while sampling the full lifecycle."""
+        from db_repro_agent.metrics.collector import MetricsCollector
+        from db_repro_agent.metrics.mysql_metrics import MySQLMetricsProvider
+        from db_repro_agent.metrics.sampler import MetricsSampler
+        from db_repro_agent.metrics.system_metrics import SystemMetricsProvider
+        from db_repro_agent.metrics.timeline import ExperimentPhase, ExperimentTimeline
+        from db_repro_agent.models.evidence import SnapshotBoundary
+        from db_repro_agent.tools.database.mysql import MySQLAdapter, MySQLConfig
+        from post_agent_support.executor import Executor
+        from post_agent_support.tools import to_jsonable
+
+        windows = propagation_spec["phase_windows"]
+        active_nodes = set(propagation_spec["active_injection_nodes"])
+        active_tasks = [
+            task for task in blueprint.task_specs
+            if task.get("metadata", {}).get("root_cause") in active_nodes
+        ]
+        if not active_tasks:
+            raise ValueError("propagation execution has no TaskSpec for an active injection root")
+        active_task_ids = {task["task_id"] for task in active_tasks}
+        active_dependencies = [
+            edge for edge in blueprint.dependencies
+            if edge[0] in active_task_ids and edge[1] in active_task_ids
+        ]
+        dag = agent_tools.build_task_dag(active_tasks, active_dependencies)
+        max_action_duration = max(
+            (float(action.get("duration_sec") or 0)
+             for task in active_tasks for action in task.get("actions", [])),
+            default=0.0,
+        )
+        if max_action_duration > float(windows["injection_seconds"]):
+            raise ValueError(
+                f"active injection action duration {max_action_duration}s exceeds "
+                f"injection window {windows['injection_seconds']}s"
+            )
+        safety = agent_tools.check_safety(
+            dag,
+            self.config,
+            max_duration_sec=float(blueprint.experiment_request["max_duration_sec"]),
+            injection_observe_sec=float(windows["injection_seconds"]),
+            expected_workload=blueprint.workload_spec,
+            allow_alter_table=self._is_assigned_codex_database(run_dir, blueprint.data_spec.database),
+            allow_drop_table_in_assigned_database=self._is_assigned_codex_database(
+                run_dir, blueprint.data_spec.database
+            ),
+            assigned_database=(
+                blueprint.data_spec.database
+                if self._is_assigned_codex_database(run_dir, blueprint.data_spec.database)
+                else None
+            ),
+        )
+        write_json(run_dir / "task_dag.json", dag)
+        write_json(run_dir / "safety.json", safety)
+        if not safety.get("approved"):
+            raise RuntimeError("TaskSpec safety check failed: " + "; ".join(safety.get("reasons", [])))
+
+        if not blueprint.workload_spec.get("enabled") or blueprint.workload_spec.get("method") != "sql":
+            raise ValueError("propagation mode requires an enabled SQL background workload")
+
+        adapter = MySQLAdapter(MySQLConfig(
+            host=self.config.mysql_host,
+            port=self.config.mysql_port,
+            user=self.config.mysql_user,
+            password=self.config.mysql_password,
+            database=blueprint.data_spec.database,
+        ))
+        mysql_metrics = MySQLMetricsProvider(adapter, persistent_connection=True)
+        collector = MetricsCollector({
+            "mysql": mysql_metrics,
+            "system": SystemMetricsProvider(),
+        })
+        sampler = MetricsSampler(collector, interval_seconds=float(windows["sample_interval_seconds"]))
+        timeline = ExperimentTimeline()
+        snapshots: dict[str, Any] = {}
+        trace = None
+        execution_error: str | None = None
+        executor = Executor(self.config, round_dir=str(run_dir))
+
+        def wait_window(seconds: float, workload_handle: dict[str, Any], phase: str) -> None:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                status = workload_handle["status"]()
+                if status.get("errors"):
+                    raise RuntimeError(f"background workload failed during {phase}: {status['errors'][:3]}")
+                if not status.get("running"):
+                    raise RuntimeError(f"background workload stopped during {phase}")
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+        try:
+            with self._background_workload(blueprint) as workload_handle:
+                if not workload_handle.get("enabled"):
+                    raise RuntimeError("background workload did not start")
+                sampler.start(timeline, phase=ExperimentPhase.WARMUP)
+                try:
+                    wait_window(float(windows["warmup_seconds"]), workload_handle, "warmup")
+                    sampler.set_phase(ExperimentPhase.BASELINE, name="baseline_start")
+                    wait_window(float(windows["baseline_seconds"]), workload_handle, "baseline")
+                    snapshots["baseline"] = sampler.capture_snapshot(SnapshotBoundary.PRE_INJECTION).model_dump(mode="json")
+
+                    injection_start = time.monotonic()
+                    sampler.set_phase(ExperimentPhase.INJECTION, name="injection_start", metadata={
+                        "active_injection_nodes": sorted(active_nodes),
+                        "active_task_ids": sorted(active_task_ids),
+                    })
+                    try:
+                        trace = executor.execute(
+                            dag,
+                            max_duration_sec=min(
+                                int(blueprint.experiment_request["max_duration_sec"]),
+                                int(windows["injection_seconds"]),
+                            ),
+                            cleanup=False,
+                        )
+                    except Exception as exc:
+                        execution_error = f"{type(exc).__name__}: {exc}"
+
+                    remaining = float(windows["injection_seconds"]) - (time.monotonic() - injection_start)
+                    if remaining > 0:
+                        wait_window(remaining, workload_handle, "injection")
+                    snapshots["post_action"] = sampler.capture_snapshot(SnapshotBoundary.POST_ACTION).model_dump(mode="json")
+                finally:
+                    # The anomaly cleanup is deliberately before recovery sampling.
+                    sampler.set_phase(ExperimentPhase.OBSERVING, name="anomaly_cleanup_start")
+                    if trace is not None:
+                        executor.cleanup(dag, trace)
+                    sampler.set_phase(ExperimentPhase.RECOVERY, name="recovery_start")
+                    try:
+                        wait_window(float(windows["recovery_seconds"]), workload_handle, "recovery")
+                        snapshots["post_recovery"] = sampler.capture_snapshot(SnapshotBoundary.POST_RECOVERY).model_dump(mode="json")
+                    finally:
+                        sampler.stop()
+        except Exception as exc:
+            execution_error = execution_error or f"{type(exc).__name__}: {exc}"
+        finally:
+            if sampler.running:
+                sampler.stop()
+            close_metrics = getattr(mysql_metrics, "close", None)
+            if close_metrics is not None:
+                close_metrics()
+
+        records = timeline.records()
+        timeline.write_jsonl(run_dir / "metrics_timeline.jsonl")
+        phase_samples = {
+            phase.value: [sample.model_dump(mode="json") for sample in timeline.samples if sample.phase == phase]
+            for phase in ExperimentPhase
+        }
+        result = {
+            "execution_trace": to_jsonable(trace) if trace is not None else None,
+            "timeline_markers": [item for item in records if item["record_type"] == "marker"],
+            "phase_sample_counts": {key: len(value) for key, value in phase_samples.items()},
+            "phase_metrics": phase_samples,
+            "snapshots": snapshots,
+            "metric_collection_errors": list(collector.errors),
+            "active_injection_nodes": sorted(active_nodes),
+            "active_task_ids": sorted(active_task_ids),
+            "safety": safety,
+            "execution_error": execution_error,
+            "cleanup_status": getattr(trace, "cleanup_status", "not_run"),
+            "cleanup_errors": list(getattr(trace, "cleanup_errors", [])),
+            "workload_config": {
+                key: value for key, value in blueprint.workload_spec.items()
+                if key not in {"password", "secret", "api_key"}
+            },
+        }
+        write_json(run_dir / "metrics_snapshots.json", snapshots)
+        write_json(run_dir / "propagation_execution_result.json", result)
+        if execution_error:
+            raise RuntimeError(f"propagation executor failed: {execution_error}")
+        if trace is None:
+            raise RuntimeError("propagation executor produced no execution trace")
+        task_failures = [
+            task_id for task_id, task in trace.tasks.items()
+            if task.status != "completed"
+        ]
+        if task_failures or trace.cleanup_status not in {"completed", "success"} or trace.cleanup_errors:
+            raise RuntimeError(
+                f"propagation task execution or cleanup failed: tasks={task_failures}, "
+                f"cleanup_status={trace.cleanup_status}, cleanup_errors={trace.cleanup_errors}"
+            )
+        return result
+
     def _execute_external_dbms(self, blueprint: ReproductionBlueprint, run_dir: Path) -> dict[str, Any]:
         dbms = normalize_dbms(blueprint.incident_spec.dbms)
         adapter = SqlServerAdapter() if dbms == "sqlserver" else PostgresAdapter()
@@ -785,10 +972,10 @@ class ReproductionRuntime:
         return None
 
     @contextmanager
-    def _background_workload(self, blueprint: ReproductionBlueprint) -> Iterator[None]:
+    def _background_workload(self, blueprint: ReproductionBlueprint) -> Iterator[dict[str, Any]]:
         spec = blueprint.workload_spec
         if not spec.get("enabled") or spec.get("method") in {None, "none"}:
-            yield
+            yield {"enabled": False, "status": lambda: {"running": False, "errors": []}}
             return
         if spec.get("method") != "sql":
             raise RuntimeError(f"Unsupported InputAnalysis workload method: {spec.get('method')}")
@@ -814,8 +1001,11 @@ class ReproductionRuntime:
             threads = [threading.Thread(target=pg_worker, daemon=True) for _ in range(max(1, int(spec.get("concurrency", 1))))]
             for thread in threads:
                 thread.start()
+            handle = {"enabled": True, "status": lambda: {
+                "running": any(thread.is_alive() for thread in threads), "errors": list(errors)
+            }}
             try:
-                yield
+                yield handle
             finally:
                 stop.set()
                 for thread in threads:
@@ -853,8 +1043,11 @@ class ReproductionRuntime:
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, int(spec.get("concurrency", 1))))]
         for thread in threads:
             thread.start()
+        handle = {"enabled": True, "status": lambda: {
+            "running": any(thread.is_alive() for thread in threads), "errors": list(errors)
+        }}
         try:
-            yield
+            yield handle
         finally:
             stop.set()
             for thread in threads:
@@ -862,7 +1055,9 @@ class ReproductionRuntime:
         if errors:
             raise RuntimeError(f"background workload failed: {errors[:3]}")
 
-    def _validate_blueprint_safety(self, blueprint: ReproductionBlueprint) -> None:
+    def _validate_blueprint_safety(
+        self, blueprint: ReproductionBlueprint, *, allow_alter_table: bool = False
+    ) -> None:
         self._safe_database_name(blueprint.data_spec.database)
         for statement in blueprint.data_spec.schema_sql + blueprint.data_spec.generation_sql:
             self._validate_setup_sql(statement)
@@ -878,6 +1073,9 @@ class ReproductionRuntime:
             self.config,
             max_duration_sec=float(request.get("max_duration_sec", self.config.max_duration_sec)),
             expected_workload=request.get("workload") or {},
+            allow_alter_table=allow_alter_table,
+            allow_drop_table_in_assigned_database=allow_alter_table,
+            assigned_database=blueprint.data_spec.database if allow_alter_table else None,
         )
         if not result.get("approved"):
             raise ValueError("unsafe blueprint TaskSpecs: " + "; ".join(result.get("reasons", [])))
@@ -894,6 +1092,37 @@ class ReproductionRuntime:
         if re.search(r"(^|_)(prod|production|live)($|_)", database, re.I):
             raise ValueError(f"database name looks like production: {database}")
         return database
+
+    def _drop_assigned_database(self, database: str) -> None:
+        """Drop only a database name allocated by CodexRuntime for this run."""
+        if not re.fullmatch(r"repro_[A-Za-z0-9_]+", database):
+            raise ValueError("refusing to drop a database not allocated by CodexRuntime")
+        import pymysql
+
+        connection = pymysql.connect(
+            host=self.config.mysql_host,
+            port=self.config.mysql_port,
+            user=self.config.mysql_user,
+            password=self.config.mysql_password,
+            autocommit=True,
+            connect_timeout=5,
+        )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _is_assigned_codex_database(run_dir: Path, database: str) -> bool:
+        config_path = run_dir.parent / "codex_config.json"
+        if not config_path.is_file() or not re.fullmatch(r"repro_[A-Za-z0-9_]+", database):
+            return False
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return config.get("reproduction_mode") == "propagation" and config.get("target_database") == database
 
     def _complete_phase(self, run_dir: Path, state: RunState, phase: str) -> None:
         if phase not in state.completed_phases:

@@ -17,6 +17,7 @@ class MetricsCollector:
     def __init__(self, providers: dict[str, MetricProvider], logger: logging.Logger | None = None) -> None:
         self.providers = providers
         self.logger = logger or logging.getLogger("db_repro_agent.metrics")
+        self.errors: list[dict[str, str]] = []
 
     def collect_once(self, timeline: ExperimentTimeline, *, phase: ExperimentPhase | None = None) -> dict[str, float]:
         collected: dict[str, float] = {}
@@ -28,6 +29,7 @@ class MetricsCollector:
                     timeline.add_sample(full_name, value, phase=phase)
                     collected[full_name] = float(value)
             except Exception as exc:
+                self.errors.append({"provider": provider_name, "error": str(exc)})
                 self.logger.warning("metric provider failed provider=%s error=%s", provider_name, exc)
         return collected
 

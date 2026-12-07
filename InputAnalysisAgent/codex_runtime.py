@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -88,9 +89,7 @@ class CodexRuntime:
             for action in task.get("actions", []) + task.get("cleanup_actions", []):
                 if action.get("database", blueprint.data_spec.database) != blueprint.data_spec.database:
                     raise ValueError("all actions must use the assigned database")
-                if action["kind"] == "benchbase_burst_command":
-                    raise ValueError("benchbase_burst_command is not implemented by this executor")
-        self.runtime._validate_blueprint_safety(blueprint)
+        self.runtime._validate_blueprint_safety(blueprint, allow_alter_table=True)
         self.runtime._write_blueprint_artifacts(attempt, blueprint)
         self.runtime._complete_phase(attempt, state, "planning")
         state.phase = "approval"
@@ -151,12 +150,82 @@ class CodexRuntime:
             self._event(root, phase, status="completed")
             return result
         except Exception as exc:
-            state.status, state.last_error = "failed", str(exc)
-            save_state(attempt, state)
-            write_json(attempt / "failure.json", {"phase": phase, "error": str(exc)})
-            self._finish_attempt(root, "failed")
-            self._event(root, phase, status="failed", error=str(exc))
+            execution_result_path = attempt / "propagation_execution_result.json"
+            experiment_execution_failure = False
+            if phase == "execution" and execution_result_path.is_file():
+                execution_result = self.runtime._read_json(execution_result_path)
+                execution_trace = execution_result.get("execution_trace") or {}
+                task_results = (execution_trace.get("tasks") or {}).values()
+                experiment_execution_failure = any(
+                    task.get("status") == "failed" for task in task_results
+                ) and not execution_result.get("cleanup_errors")
+            state.last_error = str(exc)
+            failure = {
+                "failure_class": "experiment_execution" if experiment_execution_failure else "technical",
+                "phase": phase, "error": str(exc),
+                       "exception_type": type(exc).__name__, "timestamp": time.time()}
+            write_json(attempt / "failure.json", failure)
+            if experiment_execution_failure:
+                run_config = self.runtime._read_json(root / "codex_config.json")
+                current = self.runtime._read_json(root / "current_attempt.json")
+                terminal = int(current["number"]) >= int(run_config["max_attempts"])
+                state.phase = "completed" if terminal else "reflection_required"
+                state.status = "completed" if terminal else "running"
+                save_state(attempt, state)
+                write_json(root / "run_result.json", {
+                    "terminal": terminal,
+                    "outcome": "not_reproduced",
+                    "attempt": current["number"],
+                    "reflections_used": int(current["number"]) - 1,
+                    "termination_reason": "budget_exhausted" if terminal else None,
+                })
+                self._event(root, "experiment-execution-failure", **failure)
+            else:
+                state.status = "failed"
+                save_state(attempt, state)
+                write_json(attempt / "technical_failure.json", failure)
+                self._event(root, "technical-failure", **failure)
             raise
+
+    def retry_technical(self, root: str | Path, reason: str) -> dict[str, Any]:
+        """Archive a failed technical attempt and reopen its deterministic phases."""
+        root, config, current, attempt, state = self._context(root)
+        failure_path = attempt / "technical_failure.json"
+        if state.status != "failed" or not failure_path.is_file():
+            raise ValueError("technical retry requires a persisted technical_failure.json")
+        if not reason.strip():
+            raise ValueError("technical retry reason is required")
+
+        retries_root = root / "technical_retries"
+        retries_root.mkdir(exist_ok=True)
+        existing = [path for path in retries_root.glob(f"attempt_{current['number']}_retry_*")]
+        retry_number = len(existing) + 1
+        archive = retries_root / f"attempt_{current['number']}_retry_{retry_number}"
+        shutil.copytree(attempt, archive)
+
+        database = config["target_database"]
+        self.runtime._drop_assigned_database(database)
+        reset_phases = {"preparation", "calibration", "graph", "execution", "propagation_evaluation", "evaluation", "completed"}
+        state.completed_phases = [phase for phase in state.completed_phases if phase not in reset_phases]
+        state.phase, state.status, state.last_error = "approval", "running", ""
+        save_state(attempt, state)
+        for name in (
+            "preparation_result.json", "explain_result.json", "calibration_result.json",
+            "propagation_spec.json", "task_dag.json", "safety.json", "execution_bundle.json",
+            "propagation_execution_result.json", "metrics_timeline.jsonl", "metrics_snapshots.json",
+            "propagation_evaluation.json", "evaluation_result.json", "reproduction_report.json",
+            "failure.json", "technical_failure.json",
+        ):
+            path = attempt / name
+            if path.is_file():
+                path.unlink()
+        write_json(attempt / "technical_retry.json", {
+            "retry_number": retry_number, "reason": reason,
+            "archived_attempt": str(archive.relative_to(root)), "timestamp": time.time(),
+        })
+        self._event(root, "retry-technical", retry_number=retry_number, reason=reason,
+                    archived_attempt=str(archive.relative_to(root)))
+        return self.status(root)
 
     def inspect(self, root: str | Path, *, capabilities: bool = False) -> dict[str, Any]:
         _, config, _, attempt, _ = self._context(root)
@@ -220,8 +289,9 @@ class CodexRuntime:
         if state.phase in {"completed", "reflection_required"} or "graph" in state.completed_phases or "execution" in state.completed_phases:
             raise ValueError("graph is frozen; use reflection to revise")
         from InputAnalysisAgent.propagation_adapter import validate_spec, validate_injections
-        spec = validate_spec(payload)
-        validate_injections(self.runtime._read_json(attempt / "blueprint.json"), spec)
+        blueprint = self.runtime._read_json(attempt / "blueprint.json")
+        spec = validate_spec(payload, blueprint=blueprint)
+        validate_injections(blueprint, spec)
         write_json(attempt / "propagation_spec.json", spec)
         self.runtime._complete_phase(attempt, state, "graph")
         self._event(root, "submit-graph", graph_id=spec["graph"]["graph_id"])
@@ -254,6 +324,10 @@ class CodexRuntime:
             raise ValueError("failed attempt cannot execute again; use revise")
         if "execution" in state.completed_phases:
             return self.runtime._read_json(attempt / "execution_bundle.json")
+        if config.get("reproduction_mode") == "propagation":
+            spec = self.runtime._read_json(attempt / "propagation_spec.json")
+            return self._perform(root, "execution", "execution_bundle.json",
+                                 lambda bp: self.runtime._execute_propagation(bp, attempt, spec))
         return self._perform(root, "execution", "execution_bundle.json",
                              lambda bp: self.runtime._execute(bp, attempt))
 
@@ -356,11 +430,14 @@ class CodexRuntime:
             for action in task.get("actions", []) + task.get("cleanup_actions", []):
                 if action.get("database", config["target_database"]) != config["target_database"] or action["kind"] == "benchbase_burst_command":
                     raise ValueError("invalid revised action database or unsupported kind")
-        self.runtime._validate_blueprint_safety(bp)
+        self.runtime._validate_blueprint_safety(bp, allow_alter_table=True)
         write_json(attempt / "reflection_result.json", payload)
         old_path = attempt / "blueprint.json"
         old = self.runtime._read_json(old_path) if old_path.exists() else {}
         write_json(attempt / "blueprint_diff.json", {k: {"before": old.get(k), "after": v} for k, v in bp.to_dict().items() if old.get(k) != v})
+        # Attempts reuse the run's assigned database name; remove the prior
+        # attempt's schema before the revised blueprint is prepared.
+        self.runtime._drop_assigned_database(config["target_database"])
         self._new_attempt(root, current["number"] + 1)
         _, _, _, next_attempt, _ = self._context(root)
         write_json(next_attempt / "revision.json", {"previous_attempt": str(attempt), "reason": reason})

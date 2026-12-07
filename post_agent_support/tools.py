@@ -813,6 +813,9 @@ def check_safety(
     max_duration_sec: float | None = None,
     injection_observe_sec: float | None = None,
     expected_workload: dict | None = None,
+    allow_alter_table: bool = False,
+    allow_drop_table_in_assigned_database: bool = False,
+    assigned_database: str | None = None,
 ) -> dict[str, Any]:
     """
     Run safety checks against an ExecutableTaskDAG.
@@ -829,6 +832,9 @@ def check_safety(
         max_duration_sec=max_duration_sec,
         injection_observe_sec=injection_observe_sec,
         expected_workload=expected_workload,
+        allow_alter_table=allow_alter_table,
+        allow_drop_table_in_assigned_database=allow_drop_table_in_assigned_database,
+        assigned_database=assigned_database,
     )
     return {
         "approved": result.approved,

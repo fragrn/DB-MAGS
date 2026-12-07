@@ -1,6 +1,9 @@
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from InputAnalysisAgent.codex_runtime import CodexRuntime
 from InputAnalysisAgent.hitl import load_state, save_state, write_json
@@ -13,7 +16,9 @@ class PropagationModeTests(unittest.TestCase):
             "edges": [{"source": "root", "target": "symptom", "mechanism": "test mechanism",
                        "provenance": "agent_inference", "confidence": 0.5}]},
             "active_injection_nodes": ["root"],
-            "observation_spec": {"root": "observe root", "symptom": "observe symptom"}})
+            "observation_spec": {"root": "observe root", "symptom": "observe symptom"},
+            "phase_windows": {"warmup_seconds": 0, "baseline_seconds": 1,
+                "injection_seconds": 1, "recovery_seconds": 0, "sample_interval_seconds": 1}})
 
     def test_modes_and_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,3 +76,52 @@ class PropagationModeTests(unittest.TestCase):
             entries[0]["evidence_references"] = ["../missing.json"]
             with self.assertRaises(ValueError):
                 evaluate_observations(self.spec(), {"observations": entries}, attempt)
+
+    def test_runtime_executes_only_root_task_and_writes_phase_timeline(self):
+        class Provider:
+            def collect(self):
+                return {"qps": 12.0}
+
+        runtime = CodexRuntime()
+        @contextmanager
+        def workload(_blueprint):
+            yield {"enabled": True, "status": lambda: {"running": True, "errors": []}}
+        runtime.runtime._background_workload = workload
+        blueprint = SimpleNamespace(
+            task_specs=[
+                {"task_id": "inject", "metadata": {"root_cause": "root"},
+                 "actions": [{"kind": "raw_command", "command": ["inject"], "duration_sec": 0.01}],
+                 "cleanup_actions": [{"kind": "raw_command", "command": ["restore"], "duration_sec": 0.01}]},
+                {"task_id": "downstream", "metadata": {"root_cause": "symptom"},
+                 "actions": [{"kind": "raw_command", "command": ["must-not-run"], "duration_sec": 0.01}]},
+            ],
+            dependencies=[],
+            workload_spec={"enabled": True, "method": "sql", "queries": ["SELECT 1"]},
+            experiment_request={"max_duration_sec": 1},
+            data_spec=SimpleNamespace(database="repro_test"),
+            incident_spec=SimpleNamespace(dbms="mysql"),
+        )
+        spec = {
+            "active_injection_nodes": ["root"],
+            "phase_windows": {"warmup_seconds": 0.01, "baseline_seconds": 0.03,
+                "injection_seconds": 0.04, "recovery_seconds": 0.03,
+                "sample_interval_seconds": 0.005},
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("db_repro_agent.tools.database.mysql.MySQLAdapter", return_value=object()), \
+             patch("db_repro_agent.metrics.mysql_metrics.MySQLMetricsProvider", return_value=Provider()), \
+             patch("db_repro_agent.metrics.system_metrics.SystemMetricsProvider", return_value=Provider()), \
+             patch("InputAnalysisAgent.runtime.agent_tools.check_safety", return_value={"approved": True, "reasons": []}), \
+             patch("post_agent_support.executor.Executor._run_action", return_value={"ok": True}) as run_action:
+            result = runtime.runtime._execute_propagation(blueprint, Path(tmp), spec)
+
+            self.assertEqual(result["active_task_ids"], ["inject"])
+            self.assertTrue((Path(tmp) / "metrics_timeline.jsonl").is_file())
+            self.assertTrue((Path(tmp) / "metrics_snapshots.json").is_file())
+            self.assertGreater(result["phase_sample_counts"]["baseline"], 0)
+            self.assertGreater(result["phase_sample_counts"]["recovery"], 0)
+            markers = result["timeline_markers"]
+            names = [marker["name"] for marker in markers]
+            self.assertLess(names.index("injection_start"), names.index("anomaly_cleanup_start"))
+            self.assertLess(names.index("anomaly_cleanup_start"), names.index("recovery_start"))
+            self.assertEqual([call.args[1]["command"][0] for call in run_action.call_args_list], ["inject", "restore"])

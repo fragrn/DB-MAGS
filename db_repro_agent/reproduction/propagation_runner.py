@@ -35,6 +35,7 @@ class PropagationReproductionRequest(BaseModel):
     root_action: ActionBase
     background_workload: BenchBaseAction | None = None
     root_nodes: list[str] = Field(default_factory=list)
+    warmup_seconds: float = Field(default=0.0, ge=0)
     baseline_seconds: float = Field(default=1.0, ge=0)
     observe_seconds: float = Field(default=1.0, ge=0)
     recovery_seconds: float = Field(default=0.0, ge=0)
@@ -54,7 +55,10 @@ class PropagationRunResult(BaseModel):
     full_graph_success: bool = False
     metrics_sample_count: int = 0
     cleanup_success: bool = False
+    cleanup_errors: list[str] = Field(default_factory=list)
     background_alive_before_cleanup: bool | None = None
+    phase_sample_counts: dict[str, int] = Field(default_factory=dict)
+    timeline_records: list[dict[str, Any]] = Field(default_factory=list)
     timeline: Any
 
 
@@ -94,6 +98,7 @@ class PropagationRunner:
         background_started = False
         background_alive_before_cleanup: bool | None = None
         cleanup_success = False
+        cleanup_errors: list[str] = []
 
         try:
             if request.background_workload is not None:
@@ -109,14 +114,23 @@ class PropagationRunner:
                         observations,
                         observation_provider,
                         cleanup_success=False,
+                        cleanup_errors=[background_result.error_message or "background workload failed"],
                         background_alive_before_cleanup=False,
                     )
 
             self.sampler.start(timeline, phase=ExperimentPhase.WARMUP)
+            if request.warmup_seconds:
+                time.sleep(request.warmup_seconds)
+            if request.background_workload is not None and not _background_alive(self.dispatcher):
+                raise RuntimeError("background workload exited during warmup")
+
             self.sampler.set_phase(ExperimentPhase.BASELINE, name="baseline_start")
             if request.baseline_seconds:
                 time.sleep(request.baseline_seconds)
+            if request.background_workload is not None and not _background_alive(self.dispatcher):
+                raise RuntimeError("background workload exited during baseline")
 
+            injection_started = time.monotonic()
             self.sampler.set_phase(
                 ExperimentPhase.INJECTION,
                 name="root_injection_start",
@@ -125,23 +139,39 @@ class PropagationRunner:
             root_result = self.dispatcher.start(request.root_action)
             if root_result.success:
                 root_result = self.dispatcher.execute(request.root_action)
-            self.sampler.set_phase(ExperimentPhase.OBSERVING, name="propagation_observing")
-            if request.observe_seconds:
-                time.sleep(request.observe_seconds)
-            self.sampler.set_phase(ExperimentPhase.RECOVERY, name="propagation_recovery")
-            if request.recovery_seconds:
-                time.sleep(request.recovery_seconds)
+            remaining_observation = request.observe_seconds - (time.monotonic() - injection_started)
+            if remaining_observation > 0:
+                time.sleep(remaining_observation)
         finally:
-            self.sampler.stop()
+            # Stop the injected fault before observing recovery. Keep the
+            # background workload and sampler alive throughout recovery.
+            try:
+                cleanup_result = self.dispatcher.cleanup(request.root_action)
+                if not cleanup_result.success:
+                    cleanup_errors.append(cleanup_result.error_message or "anomaly cleanup failed")
+            except Exception as exc:
+                cleanup_errors.append(f"anomaly cleanup: {exc}")
+
+            if self.sampler.running:
+                self.sampler.set_phase(ExperimentPhase.RECOVERY, name="propagation_recovery")
+                if request.recovery_seconds:
+                    time.sleep(request.recovery_seconds)
+                if request.background_workload is not None and not _background_alive(self.dispatcher):
+                    cleanup_errors.append("background workload exited during recovery")
+                try:
+                    self.sampler.stop()
+                except Exception as exc:
+                    cleanup_errors.append(f"metrics sampler stop: {exc}")
+
             if request.background_workload is not None and background_started:
                 background_alive_before_cleanup = _background_alive(self.dispatcher)
-            try:
-                self.dispatcher.cleanup(request.root_action)
-                if request.background_workload is not None and background_started:
-                    self.dispatcher.benchbase.cleanup(request.background_workload)
-                cleanup_success = True
-            except Exception:
-                cleanup_success = False
+                try:
+                    background_cleanup = self.dispatcher.benchbase.cleanup(request.background_workload)
+                    if not background_cleanup.success:
+                        cleanup_errors.append(background_cleanup.error_message or "background cleanup failed")
+                except Exception as exc:
+                    cleanup_errors.append(f"background workload cleanup: {exc}")
+            cleanup_success = not cleanup_errors
 
         return self._result(
             request,
@@ -152,6 +182,7 @@ class PropagationRunner:
             observations,
             observation_provider,
             cleanup_success=cleanup_success,
+            cleanup_errors=cleanup_errors,
             background_alive_before_cleanup=background_alive_before_cleanup,
         )
 
@@ -166,6 +197,7 @@ class PropagationRunner:
         observation_provider: ObservationProvider | None,
         *,
         cleanup_success: bool,
+        cleanup_errors: list[str],
         background_alive_before_cleanup: bool | None,
     ) -> PropagationRunResult:
         if observation_provider is not None:
@@ -202,7 +234,13 @@ class PropagationRunner:
             full_graph_success=full_success,
             metrics_sample_count=len(timeline.samples),
             cleanup_success=cleanup_success,
+            cleanup_errors=cleanup_errors,
             background_alive_before_cleanup=background_alive_before_cleanup,
+            phase_sample_counts={
+                phase.value: sum(1 for sample in timeline.samples if sample.phase == phase)
+                for phase in ExperimentPhase
+            },
+            timeline_records=timeline.records(),
             timeline=timeline,
         )
 

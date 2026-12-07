@@ -37,6 +37,8 @@ class Executor:
         self,
         task_dag: dict[str, Any],
         max_duration_sec: int = 300,
+        *,
+        cleanup: bool = True,
     ) -> ExecutionTrace:
         """
         Execute all tasks in topological order, respecting dependencies and
@@ -125,9 +127,14 @@ class Executor:
                         trace.tasks[task_id].status = "failed"
                         trace.tasks[task_id].errors.append(str(exc))
 
-        # Run cleanup actions for tasks that completed
-        self._run_cleanup(task_dag, trace)
+        if cleanup:
+            self.cleanup(task_dag, trace)
 
+        return trace
+
+    def cleanup(self, task_dag: dict[str, Any], trace: ExecutionTrace) -> ExecutionTrace:
+        """Run deferred task cleanup after an observation window."""
+        self._run_cleanup(task_dag, trace)
         return trace
 
     # -------------------------------------------------------------------------
@@ -140,6 +147,8 @@ class Executor:
         elif kind == "raw_transaction_script":
             return self._run_raw_transaction_script(action)
         elif kind == "raw_command":
+            return self._run_raw_command(action, task_id)
+        elif kind == "benchbase_burst_command":
             return self._run_raw_command(action, task_id)
         elif kind == "logical_backup_command":
             return self._run_logical_backup_command(action)
@@ -154,7 +163,7 @@ class Executor:
         elif kind == "logical_backup":
             return self._run_backup(action)
         else:
-            return {"error": f"Unknown action kind: {kind}"}
+            raise ValueError(f"Unknown action kind: {kind}")
 
     def _run_sql_workload(self, action: dict, task_id: str = "") -> dict:
         """Run a SQL workload in multiple threads."""
@@ -438,12 +447,18 @@ class Executor:
         scripts = action.get("scripts") or []
         duration = float(action.get("duration_sec") or 30)
         errors: list[str] = []
+        expected_errors: list[dict[str, Any]] = []
+        step_results: list[dict[str, Any]] = []
         executed_steps = 0
         lock = threading.Lock()
+        action_started_at = time.perf_counter()
+        expected_error_codes = {int(code) for code in action.get("expected_error_codes", [])}
 
         def run_script(script: dict, worker_index: int) -> None:
             nonlocal executed_steps
             conn = None
+            current_statement_active = False
+            local_steps: list[dict[str, Any]] = []
             try:
                 conn = pymysql.connect(
                     host=self.config.mysql_host,
@@ -453,33 +468,112 @@ class Executor:
                     database=database,
                     autocommit=bool(script.get("autocommit", False)),
                     connect_timeout=5,
-                    read_timeout=max(10, int(duration) + 20),
-                    write_timeout=max(10, int(duration) + 20),
+                    read_timeout=max(1.0, duration),
+                    write_timeout=max(1.0, duration),
                 )
                 cur = conn.cursor()
                 for step in script.get("steps") or []:
+                    step_started = time.perf_counter()
                     if isinstance(step, str):
-                        cur.execute(step)
+                        sql = step
+                        remaining = duration - (step_started - action_started_at)
+                        if remaining <= 0:
+                            raise TimeoutError("raw_transaction_script action deadline exceeded")
+                        if hasattr(conn, "_read_timeout"):
+                            conn._read_timeout = max(0.01, remaining)
+                        current_statement_active = True
+                        cur.execute(sql)
+                        current_statement_active = False
                     elif isinstance(step, dict) and step.get("sleep_sec") is not None:
-                        time.sleep(float(step.get("sleep_sec") or 0))
+                        sleep_sec = float(step.get("sleep_sec") or 0)
+                        remaining = duration - (step_started - action_started_at)
+                        if remaining <= 0:
+                            raise TimeoutError("raw_transaction_script action deadline exceeded")
+                        time.sleep(min(sleep_sec, remaining))
+                        if sleep_sec > remaining:
+                            raise TimeoutError("raw_transaction_script action deadline exceeded")
+                        sql = None
                     elif isinstance(step, dict) and step.get("sql"):
-                        cur.execute(str(step["sql"]))
+                        sql = str(step["sql"])
+                        remaining = duration - (step_started - action_started_at)
+                        if remaining <= 0:
+                            raise TimeoutError("raw_transaction_script action deadline exceeded")
+                        if hasattr(conn, "_read_timeout"):
+                            conn._read_timeout = max(0.01, remaining)
+                        current_statement_active = True
+                        cur.execute(sql)
+                        current_statement_active = False
                     else:
                         continue
+                    row_count = 0
+                    result_sample: list[str] = []
+                    if sql is not None and getattr(cur, "description", None):
+                        rows = cur.fetchmany(10)
+                        row_count = len(rows)
+                        result_sample = [str(row)[:500] for row in rows[:5]]
+                    local_steps.append({
+                        "sql": sql,
+                        "elapsed_ms": round((time.perf_counter() - step_started) * 1000.0, 3),
+                        "elapsed_since_action_start_sec": round(time.perf_counter() - action_started_at, 6),
+                        "row_count_sampled": row_count,
+                        "result_sample": result_sample,
+                        "rowcount": getattr(cur, "rowcount", None) if sql is not None else None,
+                    })
                     with lock:
                         executed_steps += 1
                 if not bool(script.get("autocommit", False)):
                     conn.commit()
                 cur.close()
             except Exception as exc:
+                error_code = exc.args[0] if getattr(exc, "args", None) else None
+                cancel_result = None
+                if conn is not None and current_statement_active and (
+                    error_code in {2006, 2013}
+                    or isinstance(exc, TimeoutError)
+                    or "timed out" in str(exc).lower()
+                ):
+                    try:
+                        connection_id = int(conn.thread_id())
+                        self._kill_mysql_query(pymysql, connection_id)
+                        cancel_result = {"connection_id": connection_id, "status": "cancelled"}
+                    except Exception as cancel_exc:
+                        cancel_result = {"status": "failed", "error": str(cancel_exc)}
                 with lock:
-                    errors.append(f"{script.get('role', 'script')}[{worker_index}]: {exc}")
+                    if isinstance(error_code, int) and error_code in expected_error_codes:
+                        expected_errors.append({
+                            "role": script.get("role", "script"),
+                            "worker_index": worker_index,
+                            "code": error_code,
+                            "message": str(exc),
+                            "sql": locals().get("sql"),
+                            "elapsed_ms": round((time.perf_counter() - locals().get("step_started", action_started_at)) * 1000.0, 3),
+                            "elapsed_since_action_start_sec": round(time.perf_counter() - action_started_at, 6),
+                        })
+                    else:
+                        message = f"{script.get('role', 'script')}[{worker_index}]: {exc}"
+                        if cancel_result is not None:
+                            message += f"; server_query_cancel={cancel_result}"
+                        errors.append(message)
+                    if cancel_result is not None:
+                        local_steps.append({
+                            "sql": locals().get("sql"),
+                            "elapsed_ms": round((time.perf_counter() - locals().get("step_started", action_started_at)) * 1000.0, 3),
+                            "elapsed_since_action_start_sec": round(time.perf_counter() - action_started_at, 6),
+                            "error": str(exc),
+                            "server_query_cancel": cancel_result,
+                        })
                 if conn is not None:
                     try:
                         conn.rollback()
                     except Exception:
                         pass
             finally:
+                with lock:
+                    step_results.extend({
+                        "role": script.get("role", "script"),
+                        "worker_index": worker_index,
+                        **item,
+                    } for item in local_steps)
                 if conn is not None:
                     try:
                         conn.close()
@@ -502,6 +596,8 @@ class Executor:
             "database": database,
             "thread_count": len(threads),
             "executed_steps": executed_steps,
+            "step_results": step_results,
+            "expected_errors": expected_errors,
             "error_count": len(errors),
             "errors": errors[:10],
             "alive_threads_after_timeout": alive,
@@ -509,6 +605,23 @@ class Executor:
         if errors or alive:
             raise RuntimeError(f"raw_transaction_script failed: {result}")
         return result
+
+    def _kill_mysql_query(self, pymysql_module: Any, connection_id: int) -> None:
+        if connection_id <= 0:
+            raise ValueError("invalid MySQL connection id")
+        control = pymysql_module.connect(
+            host=self.config.mysql_host,
+            port=self.config.mysql_port,
+            user=self.config.mysql_user,
+            password=self.config.mysql_password,
+            autocommit=True,
+            connect_timeout=5,
+        )
+        try:
+            with control.cursor() as cursor:
+                cursor.execute(f"KILL QUERY {connection_id}")
+        finally:
+            control.close()
 
     def _run_raw_command(self, action: dict, task_id: str) -> dict:
         command = action.get("command") or []
@@ -595,7 +708,26 @@ class Executor:
     # -------------------------------------------------------------------------
 
     def _run_cleanup(self, task_dag: dict, trace: ExecutionTrace) -> None:
-        """Destroy ChaosBlade UIDs created during execution."""
+        """Run task and action cleanup before ending the injection phase."""
+        for task_id, task in reversed(list((task_dag.get("tasks") or {}).items())):
+            for action in reversed(task.get("actions") or []):
+                cleanup_command = action.get("cleanup_command")
+                if cleanup_command:
+                    try:
+                        self._run_raw_command({
+                            "command": cleanup_command,
+                            "duration_sec": 10,
+                            "cwd": action.get("cwd"),
+                            "env": action.get("env"),
+                        }, f"{task_id}_action_cleanup")
+                    except Exception as exc:
+                        trace.cleanup_errors.append(f"{task_id} action cleanup failed: {exc}")
+            for action in task.get("cleanup_actions") or []:
+                try:
+                    self._run_action(action.get("kind", ""), action, f"{task_id}_cleanup")
+                except Exception as exc:
+                    trace.cleanup_errors.append(f"{task_id} cleanup action failed: {exc}")
+
         for uid in self._chaosblade_uids:
             try:
                 blade_path = self.config.chaosblade_path

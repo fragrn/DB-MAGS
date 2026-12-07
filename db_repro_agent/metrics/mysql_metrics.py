@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import threading
 from typing import Any
 
 from ..tools.database.mysql import MySQLAdapter
@@ -43,8 +44,11 @@ class MySQLMetricsProvider:
         "Aborted_connects",
     )
 
-    def __init__(self, adapter: MySQLAdapter) -> None:
+    def __init__(self, adapter: MySQLAdapter, *, persistent_connection: bool = False) -> None:
         self.adapter = adapter
+        self.persistent_connection = persistent_connection
+        self._status_connection = None
+        self._status_lock = threading.Lock()
         self._previous: dict[str, float] | None = None
         self._previous_at: float | None = None
 
@@ -185,12 +189,29 @@ class MySQLMetricsProvider:
 
     def _read_status(self) -> dict[str, float]:
         placeholders = ", ".join(["%s"] * len(self.STATUS_NAMES))
-        result = self.adapter.execute_readonly(
-            f"SHOW GLOBAL STATUS WHERE Variable_name IN ({placeholders})", self.STATUS_NAMES
-        )
-        if not result.success:
-            raise RuntimeError(result.error_message or "MySQL metrics query failed")
-        return {row["Variable_name"]: float(row["Value"]) for row in result.data}
+        query = f"SHOW GLOBAL STATUS WHERE Variable_name IN ({placeholders})"
+        if not self.persistent_connection:
+            result = self.adapter.execute_readonly(query, self.STATUS_NAMES)
+            if not result.success:
+                raise RuntimeError(result.error_message or "MySQL metrics query failed")
+            rows = result.data
+        else:
+            # Keep one observer session established before injection. Opening a
+            # new session at every sample makes the sampler blind precisely
+            # when the experiment intentionally exhausts max_connections.
+            with self._status_lock:
+                if self._status_connection is None or not self._status_connection.open:
+                    self._status_connection = self.adapter.connect()
+                with self._status_connection.cursor() as cursor:
+                    cursor.execute(query, self.STATUS_NAMES)
+                    rows = cursor.fetchall()
+        return {row["Variable_name"]: float(row["Value"]) for row in rows}
+
+    def close(self) -> None:
+        with self._status_lock:
+            if self._status_connection is not None:
+                self._status_connection.close()
+                self._status_connection = None
 
 
 def _connection_errors(counters: dict[str, float]) -> float:

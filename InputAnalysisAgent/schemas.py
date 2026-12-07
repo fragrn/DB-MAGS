@@ -360,6 +360,12 @@ def _validate_action(action: Any, path: str) -> None:
         if not isinstance(concurrency, int) or isinstance(concurrency, bool) or concurrency <= 0:
             raise ValueError(f"{path}.concurrency must be a positive integer")
     elif kind == "raw_transaction_script":
+        expected_codes = action.get("expected_error_codes", [])
+        if not isinstance(expected_codes, list) or any(
+            not isinstance(code, int) or isinstance(code, bool) or code <= 0
+            for code in expected_codes
+        ):
+            raise ValueError(f"{path}.expected_error_codes must be an array of positive MySQL error codes")
         scripts = action.get("scripts")
         if not isinstance(scripts, list) or not scripts:
             raise ValueError(f"{path}.scripts must be a non-empty array")

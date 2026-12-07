@@ -11,20 +11,36 @@ from db_repro_agent.evaluation.graph_evaluator import GraphEvaluator
 from db_repro_agent.evaluation.node_evaluator import NodeObservation
 
 
-def validate_spec(payload):
+def validate_spec(payload, *, blueprint=None):
     graph = AnomalyGraph.model_validate(payload.get("graph"))
     AnomalyGraphValidator().assert_valid(graph)
     nodes = {node.node_id for node in graph.nodes}
     injections = payload.get("active_injection_nodes")
     if not isinstance(injections, list) or not injections or not all(isinstance(n, str) and n in nodes for n in injections) or len(set(injections)) != len(injections):
         raise ValueError("active_injection_nodes must be unique graph nodes")
+    graph_roots = set(graph.root_nodes or [node.node_id for node in graph.nodes if not any(edge.target == node.node_id for edge in graph.edges)])
+    if not set(injections).issubset(graph_roots):
+        raise ValueError("active_injection_nodes must be graph roots; downstream nodes are observed, not injected")
     objectives = payload.get("observation_spec")
     if not isinstance(objectives, dict) or set(objectives) != nodes:
         raise ValueError("observation_spec must cover every graph node")
     if not all(isinstance(v, str) and v.strip() for v in objectives.values()):
         raise ValueError("each observation objective must be non-empty text")
+    windows = payload.get("phase_windows")
+    if not isinstance(windows, dict):
+        raise ValueError("phase_windows must define the workload and observation durations")
+    required = ("warmup_seconds", "baseline_seconds", "injection_seconds", "recovery_seconds", "sample_interval_seconds")
+    if set(windows) != set(required):
+        raise ValueError(f"phase_windows must contain exactly {list(required)}")
+    for key, value in windows.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            raise ValueError(f"phase_windows.{key} must be a non-negative number")
+    if windows["baseline_seconds"] <= 0 or windows["injection_seconds"] <= 0 or windows["sample_interval_seconds"] <= 0:
+        raise ValueError("baseline, injection, and sample interval must be positive")
+    if blueprint is not None:
+        validate_injections(blueprint, {"active_injection_nodes": injections})
     return {"graph": graph.model_dump(mode="json"), "active_injection_nodes": injections,
-            "observation_spec": objectives}
+            "observation_spec": objectives, "phase_windows": windows}
 
 
 def validate_injections(blueprint, spec):

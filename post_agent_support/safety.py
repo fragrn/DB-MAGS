@@ -59,6 +59,9 @@ class SafetyChecker:
         max_duration_sec: float | None = None,
         injection_observe_sec: float | None = None,
         expected_workload: dict[str, Any] | None = None,
+        allow_alter_table: bool = False,
+        allow_drop_table_in_assigned_database: bool = False,
+        assigned_database: str | None = None,
     ) -> SafetyResult:
         """
         Evaluate an ExecutableTaskDAG dict and return a SafetyResult.
@@ -157,6 +160,23 @@ class SafetyChecker:
                                 sql_statements.append(step["sql"])
                 for sql in sql_statements:
                     for pat in _DANGEROUS_SQL_PATTERNS:
+                        if allow_alter_table and pat.pattern == r"\bALTER\s+TABLE\b":
+                            continue
+                        if (
+                            pat.pattern == r"\bDROP\s+TABLE\b"
+                            and allow_drop_table_in_assigned_database
+                            and assigned_database
+                            and action.get("database", assigned_database) == assigned_database
+                        ):
+                            match = re.search(
+                                r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:`[^`]+`|[A-Za-z0-9_$]+)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z0-9_$]+))?)",
+                                sql,
+                                re.IGNORECASE,
+                            )
+                            if match:
+                                identifier = match.group(1).replace("`", "").replace(" ", "")
+                                if "." not in identifier or identifier.split(".", 1)[0].casefold() == assigned_database.casefold():
+                                    continue
                         if pat.search(sql):
                             reasons.append(
                                 f"Task '{task_id}' contains dangerous SQL pattern: "
