@@ -103,3 +103,25 @@ After data preparation, Calibration runs a dedicated ReAct loop that must call
 against each query's natural-language `objective` and `expected_evidence`; the
 runtime validates tool coverage and output structure but does not apply a
 rule-based execution-plan matcher.
+
+### Claude Code CLI propagation runs
+
+With Claude Code installed and authenticated, start a propagation experiment:
+
+```sh
+python -m InputAnalysisAgent.cli claude-auto --input post.txt --output-root InputAnalysisExperiment_runs
+```
+
+Use `--hitl` and/or `--review` to require the existing approval gates.
+After an approval or an interrupted Claude decision, resume with:
+
+```sh
+python -m InputAnalysisAgent.cli claude-resume --run-dir <run-directory>
+```
+
+The controller uses the existing runtime for database preparation, EXPLAIN,
+fault execution and evaluation checks. Claude supplies stage decisions. If
+Claude requests an environment or capability probe, Python runs the existing
+read-only inspection interface. Prompts and CLI responses are stored in each
+attempt's `claude_decisions/` directory. A runtime technical failure must be
+handled through the existing technical retry interface before resuming.

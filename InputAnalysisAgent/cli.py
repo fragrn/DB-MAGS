@@ -16,6 +16,8 @@ from InputAnalysisAgent.runtime import ReproductionRuntime
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(argv if argv is not None else sys.argv[1:])
+    if argv and argv[0] in {"claude-auto", "claude-resume"}:
+        return _claude_main(argv[0], argv[1:])
     if argv and argv[0] == "codex-auto":
         parser = argparse.ArgumentParser(description="Independent Codex CLI reproduction controller")
         parser.add_argument("--input", required=True)
@@ -65,6 +67,43 @@ def main(argv: list[str] | None = None) -> int:
             print(f"InputAnalysisAgent failed: {exc}", file=sys.stderr)
             return 1
         raise
+
+
+def _claude_main(command: str, argv: list[str]) -> int:
+    from InputAnalysisAgent.claude_driver import ClaudeDriver
+    from InputAnalysisAgent.propagation_controller import PropagationController
+
+    parser = argparse.ArgumentParser(prog=f"python -m InputAnalysisAgent.cli {command}")
+    parser.add_argument("--claude-binary")
+    parser.add_argument("--model")
+    parser.add_argument("--decision-timeout-sec", type=float, default=600)
+    if command == "claude-auto":
+        parser.add_argument("--input", required=True)
+        parser.add_argument("--output-root", required=True)
+        parser.add_argument("--max-reflections", type=int, default=2)
+        parser.add_argument("--hitl", action="store_true")
+        parser.add_argument("--review", action="store_true")
+    else:
+        parser.add_argument("--run-dir", required=True)
+    args = parser.parse_args(argv)
+    try:
+        controller = PropagationController(
+            ClaudeDriver(args.claude_binary, model=args.model, timeout=args.decision_timeout_sec)
+        )
+        if command == "claude-auto":
+            post, _ = _load_input(Path(args.input))
+            result = controller.run(post, args.output_root, max_reflections=args.max_reflections,
+                                    hitl_enabled=args.hitl, review_enabled=args.review)
+        else:
+            result = controller.resume(args.run_dir)
+    except Exception as exc:
+        print(f"Claude reproduction failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if result["outcome"] == "waiting_human":
+        return WAITING_EXIT_CODE
+    return 0 if result["outcome"] == "success" else 1
 
 
 def _reproduction_main(argv: list[str]) -> int:

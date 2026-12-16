@@ -60,6 +60,8 @@ def evaluate_observations(spec, payload, attempt):
     references = {}
     nodes = {node.node_id for node in graph.nodes}
     for item in entries:
+        if not isinstance(item, dict) or "observation" not in item:
+            raise ValueError("each observation entry must be an object containing observation")
         observation = NodeObservation.model_validate(item["observation"])
         if observation.node_id not in nodes or observation.node_id in references:
             raise ValueError("unknown or duplicate observed node")

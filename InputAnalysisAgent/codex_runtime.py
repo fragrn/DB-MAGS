@@ -380,7 +380,7 @@ class CodexRuntime:
     def advance(self, root: str | Path) -> dict[str, Any]:
         root, config, current, attempt, state = self._context(root)
         actions = [("planning", "submit_blueprint"), ("approval", "prepare"),
-                   ("preparation", "explain"), ("calibration", "execute"),
+                   ("preparation", "prepare"), ("calibration", "explain"),
                    ("execution", "submit_evaluation")]
         if state.phase == "reflection_required":
             action = "submit_reflection"

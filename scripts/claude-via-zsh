@@ -1,0 +1,4 @@
+#!/bin/zsh
+# Reserve stdout for Claude's JSON. Interactive shell startup and exit
+# messages (including macOS session restoration) belong in stderr.
+exec /bin/zsh -ic 'claude "$@" >&3' claude "$@" 3>&1 1>&2
