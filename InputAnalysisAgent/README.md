@@ -125,3 +125,12 @@ Claude requests an environment or capability probe, Python runs the existing
 read-only inspection interface. Prompts and CLI responses are stored in each
 attempt's `claude_decisions/` directory. A runtime technical failure must be
 handled through the existing technical retry interface before resuming.
+
+Claude runs persist one session ID per experiment in claude_session.json.
+Run resume from the same checkout with the same Claude profile. Built-in tools
+use normal CLI permissions. The experiment MCP server provides status, schema,
+inspection, paged artifacts and metrics. Only the current Runtime action can
+be requested. The parent applies it once after the turn and reports validation
+errors to the same session. See claude_decisions/*/tools.jsonl for tool calls.
+--decision-retries defaults to 2 additional timeout retries per call. Invalid
+submissions allow three corrections, independently of --max-reflections.

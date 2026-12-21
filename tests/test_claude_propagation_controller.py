@@ -113,3 +113,32 @@ def test_resume_repairs_invalid_decision_without_reexecution(tmp_path, monkeypat
 
     monkeypatch.setattr(controller, "_decide", decide)
     assert controller.resume(tmp_path)["terminal"]
+
+
+def test_cli_timeout_retries_same_stage(tmp_path, monkeypatch):
+    from InputAnalysisAgent.claude_driver import ClaudeDriver
+
+    calls = []
+
+    def turn(prompt, root, directory, action, session):
+        calls.append(action)
+        if len(calls) == 1:
+            raise TimeoutError("API timed out")
+        return {"kind": "submit", "payload": {}}
+
+    driver = ClaudeDriver("fake", retries=1)
+    monkeypatch.setattr(driver, "_turn", turn)
+    monkeypatch.setattr("InputAnalysisAgent.claude_driver.time.sleep", lambda _: None)
+    directory = tmp_path / "attempt" / "claude_decisions" / "submit_graph_123"
+    assert driver.decide("test", directory)["kind"] == "submit"
+    assert calls == ["submit_graph", "submit_graph"]
+    assert (directory / "timeout.txt").is_file()
+
+
+def test_reading_runtime_status_does_not_refresh_timestamp(tmp_path):
+    from InputAnalysisAgent.codex_runtime import CodexRuntime
+
+    runtime = CodexRuntime()
+    run = runtime.create("post", str(tmp_path), reproduction_mode="propagation")
+    root = run["run_dir"]
+    assert runtime.status(root) == runtime.status(root)

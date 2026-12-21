@@ -75,6 +75,7 @@ def _claude_main(command: str, argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(prog=f"python -m InputAnalysisAgent.cli {command}")
     parser.add_argument("--claude-binary")
+    parser.add_argument("--decision-retries", type=int, default=2)
     parser.add_argument("--model")
     parser.add_argument("--decision-timeout-sec", type=float, default=600)
     if command == "claude-auto":
@@ -88,7 +89,7 @@ def _claude_main(command: str, argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         controller = PropagationController(
-            ClaudeDriver(args.claude_binary, model=args.model, timeout=args.decision_timeout_sec)
+            ClaudeDriver(args.claude_binary, model=args.model, timeout=args.decision_timeout_sec, retries=args.decision_retries)
         )
         if command == "claude-auto":
             post, _ = _load_input(Path(args.input))

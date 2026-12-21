@@ -59,7 +59,6 @@ class RunState:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        self.updated_at = time.time()
         return self.__dict__.copy()
 
 
@@ -159,6 +158,7 @@ def apply_controlled_patch(document: dict[str, Any], patch: dict[str, Any]) -> d
 
 
 def save_state(run_dir: Path, state: RunState) -> None:
+    state.updated_at = time.time()
     write_json(run_dir / "state.json", state.to_dict())
 
 
