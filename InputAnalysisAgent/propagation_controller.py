@@ -76,6 +76,7 @@ class PropagationController:
         run = self.runtime.create(
             post, output_root, max_reflections=max_reflections, hitl_enabled=hitl_enabled,
             review_enabled=review_enabled, reproduction_mode="propagation",
+            driver=getattr(self.driver, "name", "claude"),
         )
         return self.resume(run["run_dir"])
 
@@ -176,6 +177,14 @@ class PropagationController:
                     execution["phase_metrics"][phase] = [
                         samples[index * (len(samples) - 1) // 99] for index in range(100)
                     ]
+            if hasattr(self.driver, "decide_stage"):
+                data = {"input": _read(root / "input.json"), "target_database": context["config"]["target_database"],
+                        "artifacts": evidence, "correction": correction}
+                if action == "submit_graph":
+                    data["graph_schema"] = AnomalyGraph.model_json_schema()
+                prompt = action + "\n" + _DECISIONS[action] + "\n" + json.dumps(data, ensure_ascii=False)
+                directory = attempt / "langchain_decisions" / f"{action}_{uuid.uuid4().hex}"
+                return self.driver.decide_stage(self.runtime, root, action, prompt, directory)
             available = [kind for kind, filename in probes.items() if filename not in evidence]
             probe_instruction = (
                 f"Available read-only probes: {', '.join(available)}. Request one with an empty payload if needed."

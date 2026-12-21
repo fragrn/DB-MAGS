@@ -60,6 +60,10 @@ class RuntimeConfig:
     # Memory
     memory_file: str = "memory/long_term_memory.jsonl"
 
+    # Optional overrides for the original tool-calling planner.
+    input_analysis_llm_max_attempts: int | None = None
+    input_analysis_llm_timeout_sec: int | None = None
+
     @classmethod
     def from_env(cls, dotenv_path: str | Path = ".env") -> RuntimeConfig:
         env = {}

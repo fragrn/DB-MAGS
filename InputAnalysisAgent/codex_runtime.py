@@ -15,6 +15,17 @@ from InputAnalysisAgent.runtime import ReproductionRuntime
 from InputAnalysisAgent.schemas import ReproductionBlueprint, ReproductionEvaluation
 
 
+def _direct_agent(config):
+    return config.get("driver") == "langchain" and config.get("reproduction_mode") == "direct"
+
+
+def _fixed_criteria(root, payload):
+    path = root / "evaluation_spec.json"
+    if path.exists():
+        return {**payload, "evaluation_spec": json.loads(path.read_text())}
+    return payload
+
+
 class CodexRuntime:
     """One post, explicit phase commands, and no internal model calls."""
 
@@ -24,7 +35,7 @@ class CodexRuntime:
     def create(self, post: str, output_root: str, *, hitl_enabled: bool = False,
                review_enabled: bool = False, max_attempts: int | None = None,
                max_reflections: int | None = None, allow_abandon: bool = False,
-               reproduction_mode: str = "direct") -> dict[str, Any]:
+               reproduction_mode: str = "direct", driver: str = "codex") -> dict[str, Any]:
         if reproduction_mode not in {"direct", "propagation"}:
             raise ValueError("reproduction_mode must be direct or propagation")
         if max_reflections is not None and max_attempts is not None:
@@ -41,7 +52,7 @@ class CodexRuntime:
         root.mkdir(parents=True, exist_ok=False)
         write_json(root / "input.json", {"dba_description": post})
         write_json(root / "codex_config.json", {
-            "driver": "codex", "hitl_enabled": hitl_enabled,
+            "driver": driver, "hitl_enabled": hitl_enabled,
             "review_enabled": review_enabled, "max_attempts": max_attempts,
             "max_reflections": max_reflections, "allow_abandon": allow_abandon,
             "reproduction_mode": reproduction_mode,
@@ -66,7 +77,7 @@ class CodexRuntime:
 
     def _event(self, root: Path, command: str, **details: Any) -> None:
         with (root / "decision_history.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"timestamp": time.time(), "actor": "codex",
+            stream.write(json.dumps({"timestamp": time.time(), "actor": self.runtime._read_json(root / "codex_config.json").get("driver", "codex"),
                                      "command": command, **details}, ensure_ascii=False) + "\n")
 
     def status(self, root: str | Path) -> dict[str, Any]:
@@ -80,6 +91,8 @@ class CodexRuntime:
             raise ValueError("attempt is closed; follow advance()")
         if "planning" in state.completed_phases:
             raise ValueError("blueprint already submitted; use revise to create a new attempt")
+        if _direct_agent(config):
+            payload = _fixed_criteria(root, payload)
         blueprint = ReproductionBlueprint.from_dict(payload)
         if blueprint.data_spec.database != config["target_database"]:
             raise ValueError(f"use assigned database {config['target_database']}")
@@ -90,6 +103,8 @@ class CodexRuntime:
                 if action.get("database", blueprint.data_spec.database) != blueprint.data_spec.database:
                     raise ValueError("all actions must use the assigned database")
         self.runtime._validate_blueprint_safety(blueprint, allow_alter_table=True)
+        if _direct_agent(config) and not (root / "evaluation_spec.json").exists():
+            write_json(root / "evaluation_spec.json", blueprint.evaluation_spec)
         self.runtime._write_blueprint_artifacts(attempt, blueprint)
         self.runtime._complete_phase(attempt, state, "planning")
         state.phase = "approval"
@@ -151,6 +166,8 @@ class CodexRuntime:
             return result
         except Exception as exc:
             execution_result_path = attempt / "propagation_execution_result.json"
+            if (attempt / "direct_execution_result.json").exists():
+                execution_result_path = attempt / "direct_execution_result.json"
             experiment_execution_failure = False
             if phase == "execution" and execution_result_path.is_file():
                 execution_result = self.runtime._read_json(execution_result_path)
@@ -212,7 +229,7 @@ class CodexRuntime:
         for name in (
             "preparation_result.json", "explain_result.json", "calibration_result.json",
             "propagation_spec.json", "task_dag.json", "safety.json", "execution_bundle.json",
-            "propagation_execution_result.json", "metrics_timeline.jsonl", "metrics_snapshots.json",
+            "direct_execution_result.json", "propagation_execution_result.json", "metrics_timeline.jsonl", "metrics_snapshots.json",
             "propagation_evaluation.json", "evaluation_result.json", "reproduction_report.json",
             "failure.json", "technical_failure.json",
         ):
@@ -269,7 +286,7 @@ class CodexRuntime:
             raise ValueError("run explain before submitting calibration")
         continued = decision == "accept" or (not config["hitl_enabled"] and payload.get("continue_execution") is True)
         write_json(attempt / "calibration_result.json", {**payload, "matched": continued,
-                   "status": "accepted" if decision == "accept" else decision, "actor": "codex"})
+                   "status": "accepted" if decision == "accept" else decision, "actor": config.get("driver", "codex")})
         if continued:
             self.runtime._complete_phase(attempt, state, "calibration")
         else:
@@ -314,7 +331,7 @@ class CodexRuntime:
 
     def execute(self, root: str | Path) -> dict[str, Any]:
         root, config, _, attempt, state = self._context(root)
-        self._require(state, "calibration")
+        self._require(state, "preparation" if _direct_agent(config) else "calibration")
         if config.get("reproduction_mode", "direct") == "propagation":
             self._require(state, "graph")
             from InputAnalysisAgent.propagation_adapter import validate_injections
@@ -328,6 +345,9 @@ class CodexRuntime:
             spec = self.runtime._read_json(attempt / "propagation_spec.json")
             return self._perform(root, "execution", "execution_bundle.json",
                                  lambda bp: self.runtime._execute_propagation(bp, attempt, spec))
+        if _direct_agent(config):
+            return self._perform(root, "execution", "execution_bundle.json",
+                                 lambda bp: self.runtime._execute_direct(bp, attempt))
         return self._perform(root, "execution", "execution_bundle.json",
                              lambda bp: self.runtime._execute(bp, attempt))
 
@@ -357,7 +377,7 @@ class CodexRuntime:
         save_state(attempt, state)
         self._finish_attempt(root, "success" if evaluation.success else
                              ("partial" if evaluation.symptom_hit or evaluation.mechanism_hit else "not_reproduced"))
-        report = {"driver": "codex", "evaluation": evaluation.to_dict(), "attempt_dir": str(attempt)}
+        report = {"driver": config.get("driver", "codex"), "evaluation": evaluation.to_dict(), "attempt_dir": str(attempt)}
         write_json(attempt / "reproduction_report.json", report)
         self._event(root, "submit-evaluation", success=evaluation.success)
         return report
@@ -382,6 +402,9 @@ class CodexRuntime:
         actions = [("planning", "submit_blueprint"), ("approval", "prepare"),
                    ("preparation", "prepare"), ("calibration", "explain"),
                    ("execution", "submit_evaluation")]
+        if _direct_agent(config):
+            actions = [("planning", "submit_blueprint"), ("preparation", "prepare"),
+                       ("execution", "execute"), ("evaluation", "submit_evaluation")]
         if state.phase == "reflection_required":
             action = "submit_reflection"
         elif state.phase == "completed":
@@ -423,6 +446,8 @@ class CodexRuntime:
             raise ValueError("revision reason required")
         if current["number"] >= config["max_attempts"]:
             raise ValueError("max_attempts reached; no more attempts allowed")
+        if _direct_agent(config):
+            payload = {**payload, "revised_blueprint": _fixed_criteria(root, payload["revised_blueprint"])}
         bp = ReproductionBlueprint.from_dict(payload.get("revised_blueprint"))
         if bp.data_spec.database != config["target_database"] or bp.experiment_request["target_database"] != config["target_database"]:
             raise ValueError("revised blueprint must retain assigned database")

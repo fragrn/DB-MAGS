@@ -441,6 +441,17 @@ class ReproductionRuntime:
             return HumanDecision("feedback", feedback=input("DBA feedback: ").strip())
         return HumanDecision(choice)  # type: ignore[arg-type]
 
+    @staticmethod
+    def _generation_sql(sql, row_count):
+        def sequence(match):
+            upper = int(match[1])
+            digits = len(str(max(0, upper - 1)))
+            values = "(SELECT 0 d " + " ".join(f"UNION ALL SELECT {i}" for i in range(1, 10)) + ")"
+            source = " CROSS JOIN ".join(f"{values} d{i}" for i in range(digits))
+            number = "+".join(f"d{i}.d*{10**i}" for i in range(digits))
+            return f"(SELECT 1+{number} AS n FROM {source} WHERE {number} < {upper})"
+        return re.sub(r"\{sequence:(\d+)\}", sequence, sql).format(row_count=row_count)
+
     def _prepare_mysql(self, blueprint: ReproductionBlueprint) -> dict[str, Any]:
         import pymysql
 
@@ -465,7 +476,7 @@ class ReproductionRuntime:
                     cursor.execute(sql)
                     executed.append(sql)
                 for sql in spec.generation_sql:
-                    statement = sql.format(row_count=spec.scale_strategy.initial_rows)
+                    statement = self._generation_sql(sql, spec.scale_strategy.initial_rows)
                     self._validate_setup_sql(statement)
                     cursor.execute(statement)
                     executed.append(statement)
@@ -599,16 +610,6 @@ class ReproductionRuntime:
         propagation_spec: dict[str, Any],
     ) -> dict[str, Any]:
         """Execute only graph-root TaskSpecs while sampling the full lifecycle."""
-        from db_repro_agent.metrics.collector import MetricsCollector
-        from db_repro_agent.metrics.mysql_metrics import MySQLMetricsProvider
-        from db_repro_agent.metrics.sampler import MetricsSampler
-        from db_repro_agent.metrics.system_metrics import SystemMetricsProvider
-        from db_repro_agent.metrics.timeline import ExperimentPhase, ExperimentTimeline
-        from db_repro_agent.models.evidence import SnapshotBoundary
-        from db_repro_agent.tools.database.mysql import MySQLAdapter, MySQLConfig
-        from post_agent_support.executor import Executor
-        from post_agent_support.tools import to_jsonable
-
         windows = propagation_spec["phase_windows"]
         active_nodes = set(propagation_spec["active_injection_nodes"])
         active_tasks = [
@@ -657,6 +658,50 @@ class ReproductionRuntime:
         if not blueprint.workload_spec.get("enabled") or blueprint.workload_spec.get("method") != "sql":
             raise ValueError("propagation mode requires an enabled SQL background workload")
 
+        return self._sample_tasks(blueprint, run_dir, dag, safety, windows, active_task_ids, active_nodes)
+
+    def _execute_direct(self, blueprint, run_dir):
+        """Run every Direct task, without requiring graph nodes or calibration."""
+        from post_agent_support.safety import estimate_dag_required_sec
+        if normalize_dbms(blueprint.incident_spec.dbms) in {"postgresql", "sqlserver"}:
+            return self._execute_external_dbms(blueprint, run_dir)
+        dag = agent_tools.build_task_dag(blueprint.task_specs, blueprint.dependencies)
+        safety = self._check_external_safety(blueprint, dag)
+        write_json(run_dir / "task_dag.json", dag)
+        write_json(run_dir / "safety.json", safety)
+        if not safety["approved"]:
+            raise RuntimeError("; ".join(safety["reasons"]))
+        seconds, _ = estimate_dag_required_sec(dag)
+        windows = {"warmup_seconds": 3, "baseline_seconds": 5, "recovery_seconds": 5,
+                   "injection_seconds": max(1, seconds), "sample_interval_seconds": 1}
+        probe = SlowLogProbe(self.config) if is_slow_log_reproduction(blueprint.to_dict()) else None
+        marker = probe.marker() if probe else None
+        result = self._sample_tasks(blueprint, run_dir, dag, safety, windows,
+                                    {t["task_id"] for t in blueprint.task_specs}, None)
+        result.update(baseline=result["snapshots"]["baseline"], after=result["snapshots"]["post_recovery"],
+                      task_dag=dag, slow_log_evidence=probe.collect(marker) if probe else None)
+        if probe:
+            write_json(run_dir / "slow_log_evidence.json", result["slow_log_evidence"])
+        return result
+
+    def _sample_tasks(self, blueprint, run_dir, dag, safety, windows, active_task_ids, active_nodes):
+        from db_repro_agent.metrics.collector import MetricsCollector
+        from db_repro_agent.metrics.mysql_metrics import MySQLMetricsProvider
+        from db_repro_agent.metrics.sampler import MetricsSampler
+        from db_repro_agent.metrics.system_metrics import SystemMetricsProvider
+        from db_repro_agent.metrics.timeline import ExperimentPhase, ExperimentTimeline
+        from db_repro_agent.models.evidence import SnapshotBoundary
+        from db_repro_agent.tools.database.mysql import MySQLAdapter, MySQLConfig
+        from post_agent_support.executor import Executor
+        from post_agent_support.tools import to_jsonable
+
+        from InputAnalysisAgent.benchbase import background
+        direct = active_nodes is None
+        active_nodes = active_nodes or set()
+        spec = blueprint.workload_spec
+        workload = (background(self.config, blueprint, run_dir)
+                    if direct and spec.get("enabled") and spec.get("method") == "benchbase"
+                    else self._background_workload(blueprint))
         adapter = MySQLAdapter(MySQLConfig(
             host=self.config.mysql_host,
             port=self.config.mysql_port,
@@ -682,13 +727,13 @@ class ReproductionRuntime:
                 status = workload_handle["status"]()
                 if status.get("errors"):
                     raise RuntimeError(f"background workload failed during {phase}: {status['errors'][:3]}")
-                if not status.get("running"):
+                if workload_handle.get("enabled") and not status.get("running"):
                     raise RuntimeError(f"background workload stopped during {phase}")
                 time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
         try:
-            with self._background_workload(blueprint) as workload_handle:
-                if not workload_handle.get("enabled"):
+            with workload as workload_handle:
+                if not direct and not workload_handle.get("enabled"):
                     raise RuntimeError("background workload did not start")
                 sampler.start(timeline, phase=ExperimentPhase.WARMUP)
                 try:
@@ -705,7 +750,7 @@ class ReproductionRuntime:
                     try:
                         trace = executor.execute(
                             dag,
-                            max_duration_sec=min(
+                            max_duration_sec=int(blueprint.experiment_request["max_duration_sec"]) if direct else min(
                                 int(blueprint.experiment_request["max_duration_sec"]),
                                 int(windows["injection_seconds"]),
                             ),
@@ -763,18 +808,18 @@ class ReproductionRuntime:
             },
         }
         write_json(run_dir / "metrics_snapshots.json", snapshots)
-        write_json(run_dir / "propagation_execution_result.json", result)
+        write_json(run_dir / ("direct_execution_result.json" if direct else "propagation_execution_result.json"), result)
         if execution_error:
-            raise RuntimeError(f"propagation executor failed: {execution_error}")
+            raise RuntimeError(f"experiment executor failed: {execution_error}")
         if trace is None:
-            raise RuntimeError("propagation executor produced no execution trace")
+            raise RuntimeError("experiment executor produced no execution trace")
         task_failures = [
             task_id for task_id, task in trace.tasks.items()
             if task.status != "completed"
         ]
         if task_failures or trace.cleanup_status not in {"completed", "success"} or trace.cleanup_errors:
             raise RuntimeError(
-                f"propagation task execution or cleanup failed: tasks={task_failures}, "
+                f"experiment task execution or cleanup failed: tasks={task_failures}, "
                 f"cleanup_status={trace.cleanup_status}, cleanup_errors={trace.cleanup_errors}"
             )
         return result

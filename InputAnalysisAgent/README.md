@@ -1,5 +1,50 @@
 # InputAnalysisAgent
 
+## LangChain + DeepSeek
+
+Use Python 3.11+, a local experimental MySQL instance configured for the
+existing Runtime, and `DEEPSEEK_API_KEY` (on macOS the driver also checks
+the current user's `claude-code-deepseek` Keychain entry). Run from the repository root.
+
+```bash
+python -m pip install -e '.[langchain]'
+python -m InputAnalysisAgent.cli langchain-auto \
+  --input post/slowsql/152446-mysql-slow-select-query.txt \
+  --output-root InputAnalysisExperiment_runs/langchain_152446 \
+  --max-reflections 1
+```
+
+The driver calls DeepSeek directly. Set `--model` or `DEEPSEEK_MODEL` to
+override `deepseek-flash`. Each stage receives the post and saved evidence.
+Inspect `attempt_codex_*/langchain_decisions/` for prompts and tool calls.
+Use `langchain-resume --run-dir <run-directory>` for an interrupted run.
+A completed evaluation can still report partial or unsuccessful reproduction.
+
+New LangChain runs use Direct mode. The diagram-free workflow is plan → prepare →
+execute → evaluate → optional reflection. There is no trial run or mandatory
+EXPLAIN. The agent can request schema, statistics and EXPLAIN after execution.
+The run stores LangGraph checkpoints in `agent.sqlite`, attempt summaries in
+`agent_memory.json`, and the immutable first evaluation contract in
+`evaluation_spec.json`. An interrupted decision can resume with the same tool
+context. A technical failure is recorded separately. Avoid concurrent resumes.
+
+MySQL Direct starts the selected background before the 3 s warmup, records
+5 s of baseline, runs the full injection DAG, cleans up, and records 5 s of
+recovery. Sampling is every second. See `metrics_timeline.jsonl` and
+`metrics_snapshots.json`. PostgreSQL/SQL Server retain their existing executors.
+MySQL generation SQL supports `FROM {sequence:18000} AS seq` for integers
+`seq.n` from 1 through 18000.
+
+Omit `workload_spec` for no background. For custom SQL use
+`{"enabled":true,"method":"sql","queries":["SELECT 1"],"concurrency":1}`.
+The `benchbase_tpcc` and `benchbase_tpch` tools return profiles for the Runtime.
+Set `DBMAGS_BENCHBASE_HOME` to an extracted MySQL distribution containing
+`benchbase.jar`, `lib/` and `config/mysql/` (default
+`.tools/benchbase-main/target/benchbase-mysql`). A compatible Java executable
+must be on PATH or supplied in `DBMAGS_JAVA`. Each benchmark uses a separate
+temporary database on the same MySQL server. Use custom SQL for contention on
+the incident tables. The profiles are background traffic, not audited TPC scores.
+
 ## Session-driven reproduction modes
 
 Use Python 3.11 or newer for propagation integration. Existing runs and new
