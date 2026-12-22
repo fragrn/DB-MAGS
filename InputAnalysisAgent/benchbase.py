@@ -9,9 +9,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-def home():
-    default = Path(__file__).resolve().parents[1] / ".tools/benchbase-main/target/benchbase-mysql"
-    return Path(os.environ.get("DBMAGS_BENCHBASE_HOME", default)).resolve()
+def home(dbms="mysql"):
+    default = Path(__file__).resolve().parents[1] / f".tools/benchbase-main/target/benchbase-{dbms}"
+    return Path(os.environ.get("DBMAGS_BENCHBASE_PG_HOME" if dbms == "postgres" else "DBMAGS_BENCHBASE_HOME", default)).resolve()
 
 
 def profile(benchmark, concurrency=1):
@@ -22,13 +22,17 @@ def profile(benchmark, concurrency=1):
             "concurrency": concurrency, "scale_factor": 1 if name == "tpcc" else 0.01}
 
 
-def configuration(config, database, spec, seconds):
+def configuration(config, database, spec, seconds, dbms="mysql"):
     name = profile(spec["benchmark"])["benchmark"]
-    doc = ET.parse(home() / f"config/mysql/sample_{name}_config.xml")
+    doc = ET.parse((home() if dbms == "mysql" else home(dbms)) / f"config/{dbms}/sample_{name}_config.xml")
     root = doc.getroot()
     params = root.findtext("url").partition("?")[2]
-    url = f"jdbc:mysql://{config.mysql_host}:{config.mysql_port}/{database}?{params}"
-    for key, value in {"url": url, "username": config.mysql_user, "password": config.mysql_password,
+    url = "" if dbms == "postgres" else f"jdbc:mysql://{config.mysql_host}:{config.mysql_port}/{database}?{params}"
+    if dbms == "postgres":
+        url = f"jdbc:postgresql://{config.host or 'localhost'}:{config.port}/{database}?sslmode=disable&reWriteBatchedInserts=true"
+    user = config.user if dbms == "postgres" else config.mysql_user
+    password = config.password if dbms == "postgres" else config.mysql_password
+    for key, value in {"url": url, "username": user or os.getenv("USER", ""), "password": password,
                        "terminals": spec.get("concurrency", 1),
                        "scalefactor": spec.get("scale_factor", profile(name)["scale_factor"])}.items():
         root.find(key).text = str(value)
@@ -43,8 +47,18 @@ def configuration(config, database, spec, seconds):
 
 
 @contextmanager
-def workload_database(config):
+def workload_database(config, dbms="mysql"):
     """Keep benchmark DDL separate and cancel outstanding JDBC queries after JVM exit."""
+    if dbms == "postgres":
+        from InputAnalysisAgent.db_adapters import PostgresAdapter
+        adapter = PostgresAdapter(config)
+        database = "repro_bench_" + uuid.uuid4().hex
+        adapter.create_database_if_not_exists(database)
+        try:
+            yield database
+        finally:
+            adapter.execute(config.maintenance_db, f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+        return
     import pymysql
     database = "repro_bench_" + uuid.uuid4().hex
     with pymysql.connect(host=config.mysql_host, port=config.mysql_port, user=config.mysql_user,
@@ -68,19 +82,23 @@ def workload_database(config):
 
 @contextmanager
 def background(config, blueprint, run_dir):
+    dbms = "postgres" if blueprint.incident_spec.dbms == "postgresql" else "mysql"
+    if dbms == "postgres":
+        from InputAnalysisAgent.db_adapters import PostgresConfig
+        config = PostgresConfig.from_env()
     spec = blueprint.workload_spec
     name = profile(spec["benchmark"])["benchmark"]
     duration = int(blueprint.experiment_request["max_duration_sec"]) + 120
-    jar = home() / "benchbase.jar"
+    jar = home(dbms) / "benchbase.jar"
     if not jar.exists():
-        raise FileNotFoundError("Set DBMAGS_BENCHBASE_HOME to the extracted MySQL distribution")
+        raise FileNotFoundError("Install the matching BenchBase distribution and configure its home directory")
     log = run_dir / "benchbase.log"
-    with workload_database(config) as database, tempfile.TemporaryDirectory() as tmp, log.open("w") as output:
+    with workload_database(config, dbms) as database, tempfile.TemporaryDirectory() as tmp, log.open("w") as output:
         xml = Path(tmp) / "workload.xml"
-        configuration(config, database, spec, duration).write(xml, encoding="utf-8")
+        configuration(config, database, spec, duration, dbms).write(xml, encoding="utf-8")
         cmd = [os.getenv("DBMAGS_JAVA", "java"), "-jar", str(jar), "-b", name, "-c", str(xml),
                "--create=true", "--load=true", "--execute=true", "-d", str(run_dir / "benchbase")]
-        proc = subprocess.Popen(cmd, cwd=home(), stdout=output, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, cwd=home(dbms), stdout=output, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 600
             while "PHASE START" not in log.read_text(errors="replace"):

@@ -61,6 +61,12 @@ class CodexRuntime:
         self._new_attempt(root, 1)
         return self.status(root)
 
+    def _drop_experiment_database(self, database, blueprint):
+        if blueprint.get("incident_spec", {}).get("dbms") == "postgresql":
+            self.runtime._drop_assigned_database(database, dbms="postgresql")
+        else:
+            self.runtime._drop_assigned_database(database)
+
     def _new_attempt(self, root: Path, number: int) -> None:
         attempt = root / f"attempt_codex_{number}"
         attempt.mkdir(exist_ok=False)
@@ -221,7 +227,9 @@ class CodexRuntime:
         shutil.copytree(attempt, archive)
 
         database = config["target_database"]
-        self.runtime._drop_assigned_database(database)
+        blueprint_path = attempt / "blueprint.json"
+        blueprint = self.runtime._read_json(blueprint_path) if blueprint_path.exists() else {}
+        self._drop_experiment_database(database, blueprint)
         reset_phases = {"preparation", "calibration", "graph", "execution", "propagation_evaluation", "evaluation", "completed"}
         state.completed_phases = [phase for phase in state.completed_phases if phase not in reset_phases]
         state.phase, state.status, state.last_error = "approval", "running", ""
@@ -462,7 +470,7 @@ class CodexRuntime:
         write_json(attempt / "blueprint_diff.json", {k: {"before": old.get(k), "after": v} for k, v in bp.to_dict().items() if old.get(k) != v})
         # Attempts reuse the run's assigned database name; remove the prior
         # attempt's schema before the revised blueprint is prepared.
-        self.runtime._drop_assigned_database(config["target_database"])
+        self._drop_experiment_database(config["target_database"], old)
         self._new_attempt(root, current["number"] + 1)
         _, _, _, next_attempt, _ = self._context(root)
         write_json(next_attempt / "revision.json", {"previous_attempt": str(attempt), "reason": reason})

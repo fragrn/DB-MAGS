@@ -31,7 +31,7 @@ context. A technical failure is recorded separately. Avoid concurrent resumes.
 MySQL Direct starts the selected background before the 3 s warmup, records
 5 s of baseline, runs the full injection DAG, cleans up, and records 5 s of
 recovery. Sampling is every second. See `metrics_timeline.jsonl` and
-`metrics_snapshots.json`. PostgreSQL/SQL Server retain their existing executors.
+`metrics_snapshots.json`. PostgreSQL Direct uses the same sampling lifecycle with PG statistics. SQL Server retains its existing executor.
 MySQL generation SQL supports `FROM {sequence:18000} AS seq` for integers
 `seq.n` from 1 through 18000.
 
@@ -203,3 +203,29 @@ a failed worker or insufficient memory growth. Such results are marked
 RAM worker allocates incrementally up to the requested fraction of total RAM;
 it may not reach that target within a short window. Use actual system metrics
 to judge effects. The requested duration excludes launch and cleanup overhead.
+
+### PostgreSQL Direct
+
+The local PostgreSQL 18 service is available through psql. The adapter uses
+DBMAGS_PG_HOST, DBMAGS_PG_PORT, DBMAGS_PG_USER, DBMAGS_PG_PASSWORD and
+DBMAGS_PG_MAINTENANCE_DB (or the usual PG variables). With no host it uses
+the local Unix socket. Database creation and deletion require the matching
+PostgreSQL role privileges. Set DBMAGS_PSQL_BIN when psql is not on PATH.
+
+Agent tools support PostgreSQL schema, indexes, table statistics, instance
+settings and optional EXPLAIN. Use PostgreSQL syntax and generate_series
+in data preparation. SQL workloads, transaction scripts and host pressure
+use the shared Direct sampling lifecycle. PG metrics include connections,
+lock waiters, commits, rollbacks, block reads/hits, temp bytes and deadlocks.
+These are PG counters, not direct substitutes for MySQL metric names.
+Reflection recreates the assigned PG database, leaving prior attempt evidence
+and the first evaluation contract on disk.
+
+BenchBase PostgreSQL uses DBMAGS_BENCHBASE_PG_HOME, defaulting to
+.tools/benchbase-main/target/benchbase-postgres. Build from the bundled source
+with mvn -P postgres -DskipTests package and extract benchbase-postgres.tgz
+there. Runtime uses PostgreSQL JDBC over TCP (localhost when no host is set),
+while psql can use sockets. Supply a PG password when TCP authentication
+requires it. Both TPC-C and TPC-H use their own temporary PG database on the
+same instance. Runtime terminates residual connections and drops that database
+after stopping the JVM. Host pressure acts on the agent machine.

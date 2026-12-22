@@ -663,7 +663,7 @@ class ReproductionRuntime:
     def _execute_direct(self, blueprint, run_dir):
         """Run every Direct task, without requiring graph nodes or calibration."""
         from post_agent_support.safety import estimate_dag_required_sec
-        if normalize_dbms(blueprint.incident_spec.dbms) in {"postgresql", "sqlserver"}:
+        if normalize_dbms(blueprint.incident_spec.dbms) == "sqlserver":
             return self._execute_external_dbms(blueprint, run_dir)
         dag = agent_tools.build_task_dag(blueprint.task_specs, blueprint.dependencies)
         safety = self._check_external_safety(blueprint, dag)
@@ -709,9 +709,11 @@ class ReproductionRuntime:
             password=self.config.mysql_password,
             database=blueprint.data_spec.database,
         ))
-        mysql_metrics = MySQLMetricsProvider(adapter, persistent_connection=True)
+        pg = normalize_dbms(blueprint.incident_spec.dbms) == "postgresql"
+        from InputAnalysisAgent.pg_execution import Metrics, PGExecutor
+        mysql_metrics = Metrics(blueprint.data_spec.database) if pg else MySQLMetricsProvider(adapter, persistent_connection=True)
         collector = MetricsCollector({
-            "mysql": mysql_metrics,
+            "postgresql" if pg else "mysql": mysql_metrics,
             "system": SystemMetricsProvider(),
         })
         sampler = MetricsSampler(collector, interval_seconds=float(windows["sample_interval_seconds"]))
@@ -719,7 +721,7 @@ class ReproductionRuntime:
         snapshots: dict[str, Any] = {}
         trace = None
         execution_error: str | None = None
-        executor = Executor(self.config, round_dir=str(run_dir))
+        executor = (PGExecutor if pg else Executor)(self.config, round_dir=str(run_dir))
 
         def wait_window(seconds: float, workload_handle: dict[str, Any], phase: str) -> None:
             deadline = time.monotonic() + seconds
@@ -884,7 +886,7 @@ class ReproductionRuntime:
             "raw_command",
             "logical_backup_command",
         }
-        if normalize_dbms(blueprint.incident_spec.dbms) not in {"postgresql", "sqlserver"}:
+        if normalize_dbms(blueprint.incident_spec.dbms) != "sqlserver":
             supported_kinds.add("chaosblade")
         for task in blueprint.task_specs:
             for action in task.get("actions") or []:
@@ -1140,10 +1142,14 @@ class ReproductionRuntime:
             raise ValueError(f"database name looks like production: {database}")
         return database
 
-    def _drop_assigned_database(self, database: str) -> None:
+    def _drop_assigned_database(self, database: str, dbms: str = "mysql") -> None:
         """Drop only a database name allocated by CodexRuntime for this run."""
         if not re.fullmatch(r"repro_[A-Za-z0-9_]+", database):
             raise ValueError("refusing to drop a database not allocated by CodexRuntime")
+        if normalize_dbms(dbms) == "postgresql":
+            adapter = PostgresAdapter()
+            adapter.execute(adapter.config.maintenance_db, f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+            return
         import pymysql
 
         connection = pymysql.connect(
