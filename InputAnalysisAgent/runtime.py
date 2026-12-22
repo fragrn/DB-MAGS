@@ -884,6 +884,8 @@ class ReproductionRuntime:
             "raw_command",
             "logical_backup_command",
         }
+        if normalize_dbms(blueprint.incident_spec.dbms) not in {"postgresql", "sqlserver"}:
+            supported_kinds.add("chaosblade")
         for task in blueprint.task_specs:
             for action in task.get("actions") or []:
                 duration = float(action.get("duration_sec") or 0)

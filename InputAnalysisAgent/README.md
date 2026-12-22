@@ -179,3 +179,27 @@ be requested. The parent applies it once after the turn and reports validation
 errors to the same session. See claude_decisions/*/tools.jsonl for tool calls.
 --decision-retries defaults to 2 additional timeout retries per call. Invalid
 submissions allow three corrections, independently of --max-reflections.
+
+### Optional host pressure in LangChain Direct (MySQL)
+
+During planning and reflection the agent can call `chaosblade_cpu(cpu_percent,
+cpu_count, duration_sec)`, `chaosblade_memory(mem_percent, rate_mb_sec, duration_sec)`
+or `chaosblade_io(mode, block_mb, duration_sec)`. Each returns one TaskSpec
+action. No pressure starts during planning. The executor applies the action
+in the injection window, independently of optional SQL/BenchBase traffic.
+Use concurrent tasks for overlapping workloads. CPU percentage applies per
+selected core. Disk modes are read, write and both. Pressure affects the
+machine running the agent, not a remote database host. MySQL-internal CPU
+usage alone does not imply external CPU contention.
+
+Set `DBMAGS_CHAOSBLADE_PATH` to the blade executable or install the matching
+`.tools/chaosblade-<version>-<os>_<arch>/blade` package. The executor records
+the returned UID and verifies destruction. Inspect each attempt's
+`chaosblade/*/injection.json` for timing, parameters and actual backend.
+On Darwin a CLI success can mask an ineffective background worker. After
+destroying that UID, Runtime uses a time-limited local worker when it detects
+a failed worker or insufficient memory growth. Such results are marked
+`backend=local_pressure`, with the reason and worker measurements. The local
+RAM worker allocates incrementally up to the requested fraction of total RAM;
+it may not reach that target within a short window. Use actual system metrics
+to judge effects. The requested duration excludes launch and cleanup overhead.

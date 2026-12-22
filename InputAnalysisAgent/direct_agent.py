@@ -17,6 +17,7 @@ from InputAnalysisAgent.codex_runtime import CodexRuntime
 from InputAnalysisAgent.hitl import write_json
 from InputAnalysisAgent.react import SYSTEM_PROMPT, _call_tool
 from post_agent_support import tools as db
+from post_agent_support.chaosblade import action as pressure_action
 
 
 class State(TypedDict, total=False):
@@ -31,7 +32,7 @@ class State(TypedDict, total=False):
     result: dict
 
 
-PLAN = SYSTEM_PROMPT.replace("The post-preparation Calibration ReAct loop will call EXPLAIN and judge the evidence.", "")
+PLAN = SYSTEM_PROMPT.replace("raw_transaction_script, raw_command,", "raw_transaction_script, chaosblade, raw_command,").replace("The post-preparation Calibration ReAct loop will call EXPLAIN and judge the evidence.", "")
 INSTRUCTIONS = {
     "submit_blueprint": PLAN,
     "submit_evaluation": (
@@ -57,10 +58,17 @@ TaskSpecs ONLY inject the anomaly. Do not create setup, EXPLAIN, baseline, verif
 Put ALL schema and data setup exclusively in data_spec, never repeat setup in tasks. Use a single
 raw_transaction_script with SELECT steps when comparing queries (captures elapsed_ms and rowcount).
 For synthetic rows use FROM {sequence:18000} AS seq with column seq.n (1 through 18000, change count
-as needed). Never use recursive CTEs for generation. Use one SQL string per action and objects for cleanup_actions. Put setup in data_spec. Ensure generated
+as needed). This macro is only expanded in data_spec.generation_sql. Never use recursive CTEs for generation. Use one SQL string per action and objects for cleanup_actions. Put setup in data_spec. Ensure generated
 sequences cover target cardinalities. Prefer short workloads with explicit durations. Choose background
 only when needed by the post: omit workload_spec by default, use enabled=true method=sql with queries
 and concurrency for custom traffic, or use a BenchBase profile tool and copy its result into workload_spec.
+For MySQL Direct only: for external host CPU, memory or disk contention, use chaosblade_cpu, chaosblade_memory or
+chaosblade_io if available. Copy the returned action into a TaskSpec.actions list, never a command,
+workload_spec or cleanup action. Runtime starts it only during injection and destroys the UID.
+Use independent DAG tasks for simultaneous SQL and host pressure. Host pressure is not proof of
+database-internal load: for a query consuming CPU, reproduce the query and avoid unrelated stress.
+Compare system metrics across baseline, injection and recovery. Use modest, short profiles. On macOS report local_pressure fallback separately from native ChaosBlade.
+The resource_type and parameters must be copied exactly from the tool result; never supply binary paths.
 BenchBase loads its own standard tables; use distinct incident table names. Runtime controls start/stop.
 Use actual task results and metrics, never infer actual row counts from planned counts.
 Prior tool observations are historical context only. Never use a different attempt as current evidence."""
@@ -95,6 +103,20 @@ def evidence(directory):
             key: result[key] for key in ("execution_trace", "phase_sample_counts", "snapshots",
                                          "metric_collection_errors", "cleanup_status", "execution_error")
             if key in result}
+    injections = [read(path) for path in sorted((directory / "chaosblade").glob("*/injection.json"))]
+    if injections:
+        data["resource_injections"] = injections
+        summary = {}
+        for phase, samples in result.get("phase_metrics", {}).items():
+            groups = {}
+            for sample in samples:
+                name = sample.get("metric_name", "")
+                value = sample.get("value")
+                if name.startswith("system.") and isinstance(value, (int, float)):
+                    groups.setdefault(name, []).append(value)
+            summary[phase] = {name: {"mean": sum(values) / len(values), "peak": max(values)}
+                              for name, values in groups.items()}
+        data["host_summary_from_metrics_timeline"] = summary
     return data
 
 
@@ -142,6 +164,21 @@ def experiment_tools(runtime, root, action):
         return profile("tpch", concurrency)
 
     @tool
+    def chaosblade_cpu(cpu_percent: int = 40, cpu_count: int = 1, duration_sec: int = 5) -> dict:
+        """Plan CPU contention on local cores. Percent is per selected core. Returns one action."""
+        return pressure_action("cpu", duration_sec, cpu_percent=cpu_percent, cpu_count=cpu_count)
+
+    @tool
+    def chaosblade_memory(mem_percent: int = 5, rate_mb_sec: int = 32, duration_sec: int = 5) -> dict:
+        """Plan local RAM load. Percent is the blade target, rate is MB/s. Returns one action."""
+        return pressure_action("memory", duration_sec, mem_percent=mem_percent, rate_mb_sec=rate_mb_sec)
+
+    @tool
+    def chaosblade_io(mode: str = "read", block_mb: int = 1, duration_sec: int = 5) -> dict:
+        """Plan local disk I/O (read, write, both) in the run directory. Returns one action."""
+        return pressure_action("io", duration_sec, mode=mode, block_mb=block_mb)
+
+    @tool
     def inspect_schema() -> dict:
         """Read assigned MySQL table columns, keys and indexes."""
         return db.probe_schema(config, database)
@@ -160,11 +197,18 @@ def experiment_tools(runtime, root, action):
     @tool
     def submit(payload: dict) -> dict:
         """Submit the current decision. Correct rejected arguments in this conversation."""
+        plan = payload.get("revised_blueprint", payload)
+        if action in {"submit_blueprint", "submit_reflection"} and isinstance(plan, dict):
+            if "{sequence:" in json.dumps(plan.get("task_specs", [])):
+                raise ValueError("{sequence:N} belongs only in data_spec.generation_sql. Remove redundant "
+                                 "setup tasks and their dependencies. Runtime already prepares data.")
         return getattr(runtime, action)(root, payload)
 
     tools = [get_status, inspect_environment, inspect_mysql_global_variables, read_artifact, submit]
     if action != "submit_evaluation":
         tools.extend([benchbase_tpcc, benchbase_tpch])
+        if Path(config.chaosblade_path).is_file():
+            tools.extend([chaosblade_cpu, chaosblade_memory, chaosblade_io])
     if "preparation" in ctx["state"]["completed_phases"]:
         tools.append(explain_sql)
         if read(Path(ctx["attempt_dir"]) / "incident_spec.json").get("dbms", "mysql") == "mysql":
@@ -226,6 +270,7 @@ class DirectController:
                 return dict(update, route="tools" if pending else "model", turns=0, repairs=0)
             context = {"post": read(root / "input.json"), "target_database": ctx["config"]["target_database"],
                        "fixed_criteria": read(root / "evaluation_spec.json"), "history": history,
+                       "chaosblade_installed": Path(rt.runtime.config.chaosblade_path).is_file(),
                        "benchbase_installed": (home() / "benchbase.jar").is_file(),
                        "prior_tool_observations": state.get("observations", [])[-6:],
                        "artifacts": evidence(folder)}

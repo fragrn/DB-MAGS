@@ -20,6 +20,7 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 from post_agent_support.config import RuntimeConfig
+from post_agent_support import chaosblade
 from post_agent_support.types import ExecutionTrace, TaskResult
 from post_agent_support.tools import benchbase_transaction_types, validate_traffic_surge_profile
 
@@ -30,7 +31,7 @@ class Executor:
     def __init__(self, config: RuntimeConfig, round_dir: str | None = None):
         self.config = config
         self.round_dir = Path(round_dir) if round_dir else Path.cwd()
-        self._chaosblade_uids: list[str] = []
+        self._chaosblade_uids: dict[str, str] = {}
         self._lock = threading.Lock()
 
     def execute(
@@ -651,32 +652,43 @@ class Executor:
         return result
 
     def _run_chaosblade(self, action: dict, task_id: str) -> dict:
-        """Run a ChaosBlade command and track the UID for cleanup."""
-        blade_path = action.get("chaosblade_path", self.config.chaosblade_path)
-        resource = action.get("resource_type", "cpu")
-        duration = action.get("duration_sec", 30)
-        intensity = action.get("intensity", "high")
-
-        uid = f"{task_id}_{uuid.uuid4().hex[:6]}"
-
-        cmd_map = {
-            "cpu": [blade_path, "create", "cpu", "load", "--cpu-percent", "90"],
-            "io": [blade_path, "create", "disk", "fill", "--path", "/tmp", "--size", "100M"],
-            "memory": [blade_path, "create", "mem", "load", "--mem-percent", "80"],
-            "network": [blade_path, "create", "network", "delay", "--local-port", "3306", "--time", "300"],
-        }
-        cmd = cmd_map.get(resource, cmd_map["cpu"])
-        cmd.extend(["--uid", uid, "--timeout", f"{duration}s"])
-
+        binary = action.get("chaosblade_path") or self.config.chaosblade_path
+        directory = self.round_dir / "chaosblade" / uuid.uuid4().hex
+        directory.mkdir(parents=True)
+        args = chaosblade.arguments(action, directory)
+        log = Path(binary).resolve().parent / "logs/chaosblade.log"
+        offset = log.stat().st_size if log.exists() else 0
+        uid = chaosblade.invoke(binary, *args)
+        if not isinstance(uid, str) or not uid:
+            raise RuntimeError(f"ChaosBlade returned no UID: {uid}")
+        with self._lock:
+            self._chaosblade_uids[uid] = binary
+        record = {"task_id": task_id, "uid": uid, "resource_type": action["resource_type"],
+                  "arguments": args, "started_at": _now_iso(), "status": "created"}
+        path = directory / "injection.json"
+        record["backend"] = "chaosblade"
+        fallback = None
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=duration + 10,
-            )
+            path.write_text(json.dumps(record, indent=2))
+            started = time.monotonic()
+            if chaosblade.platform.system() == "Darwin" and action["resource_type"] != "network":
+                fallback = chaosblade.mac_worker_error(uid, binary, action["resource_type"], offset, record)
+            if not fallback:
+                time.sleep(max(0, action["duration_sec"] - (time.monotonic() - started)))
+        finally:
+            chaosblade.destroy(binary, uid)
             with self._lock:
-                self._chaosblade_uids.append(uid)
-            return {"uid": uid, "returncode": result.returncode, "stdout": result.stdout[:500]}
-        except Exception as exc:
-            return {"uid": uid, "error": str(exc)}
+                self._chaosblade_uids.pop(uid, None)
+            record.update(status="Destroyed", ended_at=_now_iso())
+            path.write_text(json.dumps(record, indent=2))
+        if fallback:
+            record.update(backend="local_pressure", blade_status="Destroyed", fallback_reason=fallback, status="running",
+                          fallback_started_at=_now_iso())
+            path.write_text(json.dumps(record, indent=2))
+            record["measurements"] = chaosblade.local_pressure(action, directory)
+            record.update(status="completed", ended_at=_now_iso())
+            path.write_text(json.dumps(record, indent=2))
+        return record
 
     def _run_backup(self, action: dict) -> dict:
         """Run mysqldump on a table."""
@@ -728,13 +740,9 @@ class Executor:
                 except Exception as exc:
                     trace.cleanup_errors.append(f"{task_id} cleanup action failed: {exc}")
 
-        for uid in self._chaosblade_uids:
+        for uid, binary in self._chaosblade_uids.items():
             try:
-                blade_path = self.config.chaosblade_path
-                subprocess.run(
-                    [blade_path, "destroy", uid],
-                    capture_output=True, timeout=10,
-                )
+                chaosblade.destroy(binary, uid)
             except Exception as exc:
                 trace.cleanup_errors.append(f"Failed to destroy {uid}: {exc}")
         self._chaosblade_uids.clear()

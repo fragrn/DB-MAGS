@@ -347,13 +347,22 @@ def _validate_action(action: Any, path: str) -> None:
         "raw_command",
         "logical_backup_command",
         "benchbase_burst_command",
+        "chaosblade",
     }
     if kind not in allowed:
         raise ValueError(f"{path}.kind must be one of {sorted(allowed)}")
     duration = action.get("duration_sec")
     if not isinstance(duration, (int, float)) or isinstance(duration, bool) or duration <= 0:
         raise ValueError(f"{path}.duration_sec must be a positive number")
-    if kind == "raw_sql_workload":
+    if kind == "chaosblade":
+        from pathlib import Path
+        from post_agent_support.chaosblade import arguments
+        if action.get("resource_type") not in {"cpu", "memory", "io"}:
+            raise ValueError(f"{path}.resource_type must be cpu, memory or io")
+        if action.get("chaosblade_path"):
+            raise ValueError("Use Runtime DBMAGS_CHAOSBLADE_PATH, omit action.chaosblade_path")
+        arguments(action, Path("."))
+    elif kind == "raw_sql_workload":
         if not isinstance(action.get("sql"), str) or not action["sql"].strip():
             raise ValueError(f"{path}.sql must be one non-empty SQL string, not an array/object")
         concurrency = action.get("concurrency")

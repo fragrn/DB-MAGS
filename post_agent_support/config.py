@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import get_type_hints
 
+from post_agent_support.chaosblade import default_path
+
 
 def _load_dotenv(path: str | Path = ".env") -> dict[str, str]:
     """Parse a .env file and return key-value pairs."""
@@ -49,7 +51,7 @@ class RuntimeConfig:
     mysql_password: str = ""
 
     # ChaosBlade
-    chaosblade_path: str = "/usr/local/bin/blade"
+    chaosblade_path: str = field(default_factory=default_path)
 
     # Safety limits
     max_connection_usage_ratio: float = 0.8

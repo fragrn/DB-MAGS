@@ -708,12 +708,8 @@ def build_chaos_task(
         }
     ]
 
-    cleanup = [
-        {
-            "kind": "chaosblade_destroy",
-            "uid": f"{{{task_id}_uid}}",  # placeholder; filled at execution time
-        }
-    ]
+    # Executor owns each create UID and verifies destruction.
+    cleanup = []
 
     risk = "high" if resource_type in ("cpu", "io") else "medium"
 

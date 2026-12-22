@@ -754,6 +754,7 @@ def _inspect_capabilities(config: RuntimeConfig) -> dict[str, Any]:
             "raw_command",
             "logical_backup_command",
             "benchbase_burst_command",
+            "chaosblade",
         ],
         "dbms_adapters": ["mysql", "postgresql", "sqlserver"],
         "mysql": {"host": config.mysql_host, "port": config.mysql_port},
